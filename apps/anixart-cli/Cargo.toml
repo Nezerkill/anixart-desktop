@@ -1,0 +1,11 @@
+[package]
+name = "anixart-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anixart-api = { path = "../../crates/anixart-api" }
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

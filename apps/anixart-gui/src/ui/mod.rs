@@ -1,0 +1,16 @@
+pub mod article;
+pub mod bookmarks;
+pub mod channels;
+pub mod collections;
+pub mod comments;
+pub mod episodes;
+pub mod feed;
+pub mod home;
+pub mod login;
+pub mod notifications;
+pub mod player_page;
+pub mod profile;
+pub mod release;
+pub mod search;
+pub mod settings;
+pub mod shell;
