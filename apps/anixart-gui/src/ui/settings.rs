@@ -1,55 +1,375 @@
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use anixart_api::store::{FileTokenStore, TokenStore};
 use libadwaita as adw;
 
-use crate::{config, state::AppState};
+use crate::theme::{self, AppTheme, MATUGEN_SCHEMES};
+use crate::upscale::UpscaleMode;
+use crate::{config, runtime, state::AppState};
 
-/// Настройки: тема, базовый URL, выход.
-pub fn page(state: &AppState, store: &FileTokenStore, on_logout: Rc<dyn Fn()>) -> gtk::Widget {
+fn short_filename(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Настройки: темы + генератор Matugen из обоев, видео/апскейлинг (AMD GPU), режим разработчика, сеть, аккаунт.
+pub fn page(
+    state: &AppState,
+    store: &FileTokenStore,
+    on_logout: Rc<dyn Fn()>,
+    on_upscale: Rc<dyn Fn(UpscaleMode)>,
+    on_deband: Rc<dyn Fn(bool)>,
+    on_dev_overlay: Rc<dyn Fn(bool)>,
+) -> gtk::Widget {
     let page = adw::PreferencesPage::new();
 
+    // ── Внешний вид и темы ───────────────────────────────────────────────────
     let appearance = adw::PreferencesGroup::builder()
         .title("Внешний вид")
+        .description("Встроенные светлые и тёмные темы, а также генерация палитры из обоев через Matugen")
         .build();
+
+    let theme_labels: Vec<&str> = AppTheme::ALL.iter().map(|t| t.label()).collect();
     let theme_row = adw::ComboRow::builder()
-        .title("Тема")
-        .model(&gtk::StringList::new(&["Системная", "Светлая", "Тёмная"]))
+        .title("Тема оформления")
+        .subtitle("Светлые и встроенные темы работают поверх системного gtk.css")
+        .model(&gtk::StringList::new(&theme_labels))
         .build();
-    let manager = adw::StyleManager::default();
-    theme_row.set_selected(match manager.color_scheme() {
-        adw::ColorScheme::ForceDark => 2,
-        adw::ColorScheme::ForceLight => 1,
-        _ => 0,
-    });
-    theme_row.connect_selected_notify(move |row| {
-        let scheme = match row.selected() {
-            1 => adw::ColorScheme::ForceLight,
-            2 => adw::ColorScheme::ForceDark,
-            _ => adw::ColorScheme::Default,
-        };
-        adw::StyleManager::default().set_color_scheme(scheme);
+
+    let current_theme = config::load_theme()
+        .as_deref()
+        .map(AppTheme::from_key)
+        .unwrap_or(AppTheme::System);
+    let syncing_theme = Rc::new(Cell::new(false));
+    theme_row.set_selected(current_theme.as_index());
+    theme_row.connect_selected_notify({
+        let syncing = syncing_theme.clone();
+        move |row| {
+            if syncing.get() {
+                return;
+            }
+            let selected = AppTheme::from_index(row.selected());
+            theme::apply(selected);
+            config::save_theme(selected.as_key());
+        }
     });
     appearance.add(&theme_row);
+
+    // ── Генератор тем через Matugen ──────────────────────────────────────────
+    let saved_bundle = theme::load_matugen_bundle();
+    let manual_wallpaper = Rc::new(Cell::new(false));
+    let selected_wallpaper: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(
+        theme::detect_current_wallpaper().or_else(|| {
+            saved_bundle
+                .as_ref()
+                .map(|b| PathBuf::from(&b.wallpaper))
+                .filter(|p| p.is_file())
+        }),
+    ));
+
+    let wallpaper_subtitle = selected_wallpaper
+        .borrow()
+        .as_ref()
+        .map(|p| format!("Текущие обои: {}", short_filename(p)))
+        .unwrap_or_else(|| "Обои не обнаружены автоматически — выберите файл вручную".to_owned());
+
+    let matugen_row = adw::ActionRow::builder()
+        .title("Тема из текущих обоев (Matugen)")
+        .subtitle(&wallpaper_subtitle)
+        .build();
+
+    let pick_btn = gtk::Button::builder()
+        .icon_name("folder-pictures-symbolic")
+        .tooltip_text("Выбрать изображение вручную")
+        .valign(gtk::Align::Center)
+        .build();
+    pick_btn.add_css_class("flat");
+
+    let gen_btn = gtk::Button::with_label("Сгенерировать");
+    gen_btn.add_css_class("suggested-action");
+    gen_btn.add_css_class("pill");
+    gen_btn.set_valign(gtk::Align::Center);
+
+    matugen_row.add_suffix(&pick_btn);
+    matugen_row.add_suffix(&gen_btn);
+
+    let scheme_labels: Vec<&str> = MATUGEN_SCHEMES.iter().map(|(_, label)| *label).collect();
+    let scheme_row = adw::ComboRow::builder()
+        .title("Схема Matugen")
+        .model(&gtk::StringList::new(&scheme_labels))
+        .build();
+    let saved_scheme = config::load_matugen_scheme()
+        .or_else(|| saved_bundle.as_ref().map(|b| b.scheme.clone()))
+        .unwrap_or_else(|| MATUGEN_SCHEMES[0].0.to_owned());
+    let scheme_idx = MATUGEN_SCHEMES
+        .iter()
+        .position(|(k, _)| *k == saved_scheme)
+        .unwrap_or(0) as u32;
+    scheme_row.set_selected(scheme_idx);
+    scheme_row.connect_selected_notify(|row| {
+        let idx = (row.selected() as usize).min(MATUGEN_SCHEMES.len() - 1);
+        config::save_matugen_scheme(MATUGEN_SCHEMES[idx].0);
+    });
+
+    pick_btn.connect_clicked({
+        let selected_wallpaper = selected_wallpaper.clone();
+        let manual_wallpaper = manual_wallpaper.clone();
+        let matugen_row = matugen_row.clone();
+        move |btn| {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Изображения"));
+            filter.add_mime_type("image/*");
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+
+            let dialog = gtk::FileDialog::builder()
+                .title("Выберите обои для Matugen")
+                .filters(&filters)
+                .build();
+            let window = btn.root().and_downcast::<gtk::Window>();
+            let selected_wallpaper = selected_wallpaper.clone();
+            let manual_wallpaper = manual_wallpaper.clone();
+            let matugen_row = matugen_row.clone();
+            dialog.open(window.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        matugen_row.set_subtitle(&format!("Выбрано: {}", short_filename(&path)));
+                        manual_wallpaper.set(true);
+                        *selected_wallpaper.borrow_mut() = Some(path);
+                    }
+                }
+            });
+        }
+    });
+
+    gen_btn.connect_clicked({
+        let selected_wallpaper = selected_wallpaper.clone();
+        let manual_wallpaper = manual_wallpaper.clone();
+        let matugen_row = matugen_row.clone();
+        let scheme_row = scheme_row.clone();
+        let theme_row = theme_row.clone();
+        let syncing_theme = syncing_theme.clone();
+        move |btn| {
+            // Если пользователь не выбирал файл вручную — каждый раз подхватываем актуальные обои.
+            let wallpaper = if manual_wallpaper.get() {
+                selected_wallpaper
+                    .borrow()
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .or_else(theme::detect_current_wallpaper)
+            } else {
+                theme::detect_current_wallpaper()
+                    .or_else(|| selected_wallpaper.borrow().clone().filter(|p| p.is_file()))
+            };
+            let Some(wallpaper) = wallpaper else {
+                matugen_row.set_subtitle("Не удалось найти обои — нажмите на иконку папки слева");
+                return;
+            };
+            *selected_wallpaper.borrow_mut() = Some(wallpaper.clone());
+
+            let scheme_idx = (scheme_row.selected() as usize).min(MATUGEN_SCHEMES.len() - 1);
+            let scheme = MATUGEN_SCHEMES[scheme_idx].0.to_owned();
+            let prefer_light = AppTheme::from_index(theme_row.selected()).is_light_preference();
+
+            btn.set_sensitive(false);
+            matugen_row.set_subtitle(&format!(
+                "Генерация палитры из {}…",
+                short_filename(&wallpaper)
+            ));
+
+            let (sender, receiver) = async_channel::bounded(1);
+            runtime::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    theme::generate_with_matugen(&wallpaper, &scheme)
+                })
+                .await
+                .map_err(|e| format!("ошибка фоновой задачи: {e}"))
+                .and_then(|inner| inner);
+                let _ = sender.send(res).await;
+            });
+
+            glib::spawn_future_local({
+                let btn = btn.clone();
+                let matugen_row = matugen_row.clone();
+                let theme_row = theme_row.clone();
+                let syncing_theme = syncing_theme.clone();
+                async move {
+                    btn.set_sensitive(true);
+                    match receiver.recv().await {
+                        Ok(Ok(bundle)) => {
+                            let target = if prefer_light {
+                                AppTheme::MatugenLight
+                            } else {
+                                AppTheme::MatugenDark
+                            };
+                            theme::apply(target);
+                            config::save_theme(target.as_key());
+                            syncing_theme.set(true);
+                            theme_row.set_selected(target.as_index());
+                            syncing_theme.set(false);
+                            let name = short_filename(std::path::Path::new(&bundle.wallpaper));
+                            matugen_row.set_subtitle(&format!(
+                                "Готово ({name}) · акцент {}",
+                                if prefer_light {
+                                    &bundle.light.accent_bg
+                                } else {
+                                    &bundle.dark.accent_bg
+                                }
+                            ));
+                        }
+                        Ok(Err(err)) => {
+                            matugen_row.set_subtitle(&format!("Ошибка: {err}"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            });
+        }
+    });
+
+    appearance.add(&matugen_row);
+    appearance.add(&scheme_row);
     page.add(&appearance);
 
+    // ── Видео и апскейлинг ───────────────────────────────────────────────────
+    let video = adw::PreferencesGroup::builder()
+        .title("Видео и апскейлинг (AMD / GPU)")
+        .description(
+            "GLSL-пайплайн реального времени для libmpv: восстановление контуров аниме + AMD FSR + CAS",
+        )
+        .build();
+    let upscale_labels: Vec<&str> = UpscaleMode::ALL.iter().map(|m| m.label()).collect();
+    let upscale_row = adw::ComboRow::builder()
+        .title("Апскейлинг аниме")
+        .subtitle("Работает на лету без перезапуска серии; на 1080p-экране 2K/4K даёт суперсэмплинг")
+        .model(&gtk::StringList::new(&upscale_labels))
+        .build();
+    let syncing_upscale = Rc::new(Cell::new(false));
+    upscale_row.set_selected(state.upscale().as_index());
+    upscale_row.connect_selected_notify({
+        let state = state.clone();
+        let on_upscale = on_upscale.clone();
+        let syncing = syncing_upscale.clone();
+        move |row| {
+            if syncing.get() {
+                return;
+            }
+            let mode = UpscaleMode::from_index(row.selected());
+            state.set_upscale(mode);
+            config::save_upscale(mode.as_key());
+            on_upscale(mode);
+        }
+    });
+
+    let deband_row = adw::SwitchRow::builder()
+        .title("Удаление бандинга (Deband)")
+        .subtitle("Сглаживает цветовые ступеньки на тёмных сценах и градиентах")
+        .active(state.deband())
+        .build();
+    deband_row.connect_active_notify({
+        let state = state.clone();
+        let on_deband = on_deband.clone();
+        move |row| {
+            let enabled = row.is_active();
+            state.set_deband(enabled);
+            config::save_deband(enabled);
+            on_deband(enabled);
+        }
+    });
+
+    // ── Для разработчиков ────────────────────────────────────────────────────
+    let dev_group = adw::PreferencesGroup::builder()
+        .title("Для разработчиков")
+        .build();
+    let dev_overlay_row = adw::SwitchRow::builder()
+        .title("Оверлей статистики в плеере")
+        .subtitle(
+            "Показывает загрузку GPU, VRAM, температуру, FPS, декодер и буфер поверх видео (клавиша I)",
+        )
+        .active(state.dev_overlay())
+        .build();
+    let syncing_dev = Rc::new(Cell::new(false));
+    dev_overlay_row.connect_active_notify({
+        let state = state.clone();
+        let on_dev_overlay = on_dev_overlay.clone();
+        let syncing = syncing_dev.clone();
+        move |row| {
+            if syncing.get() {
+                return;
+            }
+            let enabled = row.is_active();
+            state.set_dev_overlay(enabled);
+            config::save_dev_overlay(enabled);
+            on_dev_overlay(enabled);
+        }
+    });
+    dev_group.add(&dev_overlay_row);
+
+    page.connect_map({
+        let state = state.clone();
+        let upscale_row = upscale_row.clone();
+        let syncing = syncing_upscale.clone();
+        let dev_overlay_row = dev_overlay_row.clone();
+        let syncing_dev = syncing_dev.clone();
+        move |_| {
+            let desired = state.upscale().as_index();
+            if upscale_row.selected() != desired {
+                syncing.set(true);
+                upscale_row.set_selected(desired);
+                syncing.set(false);
+            }
+            let desired_dev = state.dev_overlay();
+            if dev_overlay_row.is_active() != desired_dev {
+                syncing_dev.set(true);
+                dev_overlay_row.set_active(desired_dev);
+                syncing_dev.set(false);
+            }
+        }
+    });
+
+    video.add(&upscale_row);
+    video.add(&deband_row);
+    page.add(&video);
+    page.add(&dev_group);
+
+    // ── Сеть ─────────────────────────────────────────────────────────────────
     let network = adw::PreferencesGroup::builder().title("Сеть").build();
     let url_row = adw::EntryRow::builder()
         .title("Базовый URL API")
         .text(state.base_url())
+        .show_apply_button(true)
         .build();
-    url_row.connect_changed({
+    url_row.connect_apply({
         let state = state.clone();
+        let network = network.clone();
         move |row| {
-            let url = row.text().to_string();
-            state.set_base_url(&url);
-            config::save_base_url(&url);
+            let raw = row.text();
+            let trimmed = raw.trim();
+            match url::Url::parse(trimmed) {
+                Ok(parsed)
+                    if matches!(parsed.scheme(), "http" | "https")
+                        && parsed.host_str().is_some() =>
+                {
+                    row.remove_css_class("error");
+                    state.set_base_url(trimmed);
+                    config::save_base_url(trimmed);
+                    network.set_description(Some("Базовый URL сохранён"));
+                }
+                _ => {
+                    row.add_css_class("error");
+                    network.set_description(Some("Введите корректный http(s) URL"));
+                }
+            }
         }
     });
     network.add(&url_row);
     page.add(&network);
 
+    // ── Аккаунт ──────────────────────────────────────────────────────────────
     let account = adw::PreferencesGroup::builder().title("Аккаунт").build();
     let logout_row = adw::ActionRow::builder().title("Выйти").build();
     logout_row.set_subtitle(

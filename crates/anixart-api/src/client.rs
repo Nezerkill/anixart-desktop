@@ -15,10 +15,20 @@ pub const APP_VERSION_CODE: u32 = 26101718;
 /// HTTP-клиент API AnixArt.
 ///
 /// Хранит базовый URL, необязательный токен и общий `reqwest::Client`.
+#[derive(Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
     base_url: Url,
     token: Option<String>,
+}
+
+impl std::fmt::Debug for ApiClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiClient")
+            .field("base_url", &self.base_url.as_str())
+            .field("has_token", &self.token.is_some())
+            .finish()
+    }
 }
 
 impl ApiClient {

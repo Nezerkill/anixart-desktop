@@ -3,14 +3,16 @@ use anixart_api::endpoints::ArticleApi;
 use anixart_api::models::{Article, ArticleData};
 use libadwaita as adw;
 
+use crate::ui::style;
 use crate::{images, runtime, state::AppState};
 
 fn article_title(article: &Article) -> String {
     if let Some(payload) = &article.payload {
         for block in &payload.blocks {
             if let ArticleData::Header(header) = block.typed() {
-                if !header.text.is_empty() {
-                    return header.text;
+                let cleaned = style::clean_html(&header.text);
+                if !cleaned.is_empty() {
+                    return cleaned;
                 }
             }
         }
@@ -19,7 +21,11 @@ fn article_title(article: &Article) -> String {
 }
 
 fn append_paragraph(container: &gtk::Box, text: &str) {
-    let label = gtk::Label::new(Some(text));
+    let cleaned = style::clean_html(text);
+    if cleaned.is_empty() {
+        return;
+    }
+    let label = gtk::Label::new(Some(&cleaned));
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_selectable(true);
@@ -33,7 +39,11 @@ fn render_payload(container: &gtk::Box, article: &Article) {
     for block in &payload.blocks {
         match block.typed() {
             ArticleData::Header(data) => {
-                let label = gtk::Label::new(Some(&data.text));
+                let cleaned = style::clean_html(&data.text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let label = gtk::Label::new(Some(&cleaned));
                 label.set_xalign(0.0);
                 label.set_wrap(true);
                 label.add_css_class(match data.level {
@@ -49,20 +59,21 @@ fn render_payload(container: &gtk::Box, article: &Article) {
                 quote.add_css_class("card");
                 quote.set_margin_top(4);
                 quote.set_margin_bottom(4);
-                let text = gtk::Label::new(Some(&data.text));
+                let text = gtk::Label::new(Some(&style::clean_html(&data.text)));
                 text.set_xalign(0.0);
                 text.set_wrap(true);
-                text.set_margin_top(8);
-                text.set_margin_bottom(8);
-                text.set_margin_start(12);
-                text.set_margin_end(12);
+                text.set_margin_top(10);
+                text.set_margin_bottom(10);
+                text.set_margin_start(14);
+                text.set_margin_end(14);
                 quote.append(&text);
-                if !data.caption.is_empty() {
-                    let caption = gtk::Label::new(Some(&data.caption));
+                let caption_clean = style::clean_html(&data.caption);
+                if !caption_clean.is_empty() {
+                    let caption = gtk::Label::new(Some(&caption_clean));
                     caption.add_css_class("dim-label");
                     caption.set_xalign(0.0);
-                    caption.set_margin_start(12);
-                    caption.set_margin_bottom(8);
+                    caption.set_margin_start(14);
+                    caption.set_margin_bottom(10);
                     quote.append(&caption);
                 }
                 container.append(&quote);
@@ -72,12 +83,13 @@ fn render_payload(container: &gtk::Box, article: &Article) {
             }
             ArticleData::List(data) => {
                 for (index, item) in data.items.iter().enumerate() {
+                    let cleaned = style::clean_html(item);
                     let prefix = if data.style == "ordered" {
                         format!("{}. ", index + 1)
                     } else {
                         "• ".to_owned()
                     };
-                    append_paragraph(container, &format!("{prefix}{item}"));
+                    append_paragraph(container, &format!("{prefix}{cleaned}"));
                 }
             }
             ArticleData::Media(data) => {
@@ -87,7 +99,9 @@ fn render_payload(container: &gtk::Box, article: &Article) {
                     }
                     let picture = gtk::Picture::new();
                     picture.set_content_fit(gtk::ContentFit::Contain);
-                    picture.set_size_request(-1, 300);
+                    picture.set_size_request(-1, 320);
+                    picture.set_overflow(gtk::Overflow::Hidden);
+                    picture.add_css_class("feed-media");
                     images::load(&media.url, &picture);
                     container.append(&picture);
                 }
@@ -97,7 +111,7 @@ fn render_payload(container: &gtk::Box, article: &Article) {
                     let label = if data.title.is_empty() {
                         data.url.clone()
                     } else {
-                        data.title.clone()
+                        style::clean_html(&data.title)
                     };
                     container.append(&gtk::LinkButton::with_label(&data.url, &label));
                 }
@@ -125,14 +139,7 @@ pub fn page(state: &AppState, id: i64) -> adw::NavigationPage {
     content.append(&heading);
     content.append(&meta);
 
-    let scroller = gtk::ScrolledWindow::builder()
-        .child(&content)
-        .vexpand(true)
-        .build();
-    let page = adw::NavigationPage::builder()
-        .title("Статья")
-        .child(&scroller)
-        .build();
+    let page = super::style::detail_page("Статья", &content);
 
     let client = state.client();
     let (sender, receiver) = async_channel::bounded(1);

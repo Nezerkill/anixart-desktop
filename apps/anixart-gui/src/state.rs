@@ -4,12 +4,18 @@ use std::rc::Rc;
 use anixart_api::models::Profile;
 use anixart_api::{ApiClient, ApiError};
 
+use crate::upscale::UpscaleMode;
+
 #[derive(Debug, Default)]
 struct AppData {
     base_url: String,
     token: Option<String>,
     profile_id: Option<i64>,
     profile: Option<Profile>,
+    client: Option<ApiClient>,
+    upscale: UpscaleMode,
+    deband: bool,
+    dev_overlay: bool,
 }
 
 /// Состояние GUI-приложения (один поток GTK, поэтому `Rc<RefCell>`).
@@ -36,11 +42,15 @@ impl AppState {
     }
 
     pub fn set_base_url(&self, url: impl Into<String>) {
-        self.0.borrow_mut().base_url = url.into();
+        let mut data = self.0.borrow_mut();
+        data.base_url = url.into();
+        data.client = None;
     }
 
     pub fn set_token(&self, token: Option<String>) {
-        self.0.borrow_mut().token = token;
+        let mut data = self.0.borrow_mut();
+        data.token = token;
+        data.client = None;
     }
 
     pub fn profile_id(&self) -> Option<i64> {
@@ -63,14 +73,43 @@ impl AppState {
         self.0.borrow().token.is_some()
     }
 
-    /// Клиент API с текущим базовым URL и токеном (если он есть).
+    pub fn upscale(&self) -> UpscaleMode {
+        self.0.borrow().upscale
+    }
+
+    pub fn set_upscale(&self, mode: UpscaleMode) {
+        self.0.borrow_mut().upscale = mode;
+    }
+
+    pub fn deband(&self) -> bool {
+        self.0.borrow().deband
+    }
+
+    pub fn set_deband(&self, enabled: bool) {
+        self.0.borrow_mut().deband = enabled;
+    }
+
+    pub fn dev_overlay(&self) -> bool {
+        self.0.borrow().dev_overlay
+    }
+
+    pub fn set_dev_overlay(&self, enabled: bool) {
+        self.0.borrow_mut().dev_overlay = enabled;
+    }
+
+    /// Клиент API с текущим базовым URL и токеном (переиспользует общий пул соединений).
     pub fn client(&self) -> Result<ApiClient, ApiError> {
-        let data = self.0.borrow();
+        let mut data = self.0.borrow_mut();
+        if let Some(client) = &data.client {
+            return Ok(client.clone());
+        }
         let client = ApiClient::new(&data.base_url)?;
-        Ok(match &data.token {
+        let client = match &data.token {
             Some(token) => client.with_token(token.clone()),
             None => client,
-        })
+        };
+        data.client = Some(client.clone());
+        Ok(client)
     }
 }
 
@@ -93,5 +132,21 @@ mod tests {
         let state = AppState::default();
         assert!(!state.is_authed());
         assert_eq!(state.client().unwrap().token(), None);
+    }
+
+    #[test]
+    fn updating_base_url_or_token_invalidates_cached_client() {
+        let state = AppState::new("https://a.example");
+        let first = state.client().unwrap();
+        assert_eq!(first.base_url().as_str(), "https://a.example/");
+        assert_eq!(first.token(), None);
+
+        state.set_token(Some("tok".into()));
+        assert_eq!(state.client().unwrap().token(), Some("tok"));
+
+        state.set_base_url("https://b.example");
+        let second = state.client().unwrap();
+        assert_eq!(second.base_url().as_str(), "https://b.example/");
+        assert_eq!(second.token(), Some("tok"));
     }
 }

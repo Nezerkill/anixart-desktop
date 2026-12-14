@@ -1,12 +1,17 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::domain::de_default;
+
 /// Автор статьи (краткий профиль).
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ProfileSlim {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub login: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub avatar: String,
 }
 
@@ -14,8 +19,11 @@ pub struct ProfileSlim {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ChannelBrief {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub avatar: String,
 }
 
@@ -23,20 +31,22 @@ pub struct ChannelBrief {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Article {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
     pub author: Option<ProfileSlim>,
     pub channel: Option<ChannelBrief>,
-    #[serde(rename = "comment_count")]
+    #[serde(rename = "comment_count", default, deserialize_with = "de_default")]
     pub comment_count: i64,
-    #[serde(rename = "creation_date")]
+    #[serde(rename = "creation_date", default, deserialize_with = "de_default")]
     pub creation_date: i64,
     pub payload: Option<ArticlePayload>,
-    #[serde(rename = "vote_count")]
+    #[serde(rename = "vote_count", default, deserialize_with = "de_default")]
     pub vote_count: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub vote: i32,
-    #[serde(rename = "repost_count")]
+    #[serde(rename = "repost_count", default, deserialize_with = "de_default")]
     pub repost_count: i64,
-    #[serde(rename = "is_deleted")]
+    #[serde(rename = "is_deleted", default, deserialize_with = "de_default")]
     pub is_deleted: bool,
 }
 
@@ -44,14 +54,25 @@ pub struct Article {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ArticlePayload {
+    #[serde(default, deserialize_with = "de_default")]
     pub time: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub version: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub blocks: Vec<ArticleBlock>,
-    #[serde(rename = "block_count")]
+    #[serde(rename = "block_count", default, deserialize_with = "de_default")]
     pub block_count: i32,
-    #[serde(rename = "isCollapseAvailable")]
+    #[serde(
+        rename = "isCollapseAvailable",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub is_collapse_available: bool,
-    #[serde(rename = "isExpandAvailable")]
+    #[serde(
+        rename = "isExpandAvailable",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub is_expand_available: bool,
 }
 
@@ -59,7 +80,9 @@ pub struct ArticlePayload {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ArticleBlock {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
     pub data: Value,
 }

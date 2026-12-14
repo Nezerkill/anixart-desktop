@@ -1,28 +1,34 @@
 use serde::{Deserialize, Serialize};
 
+use super::domain::de_default;
 use super::{Profile, Release};
 
 /// Коллекция релизов.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Collection {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub description: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub image: String,
     pub creator: Option<Profile>,
-    #[serde(rename = "comment_count")]
+    #[serde(rename = "comment_count", default, deserialize_with = "de_default")]
     pub comment_count: i64,
-    #[serde(rename = "creation_date")]
+    #[serde(rename = "creation_date", default, deserialize_with = "de_default")]
     pub creation_date: i64,
-    #[serde(rename = "favorites_count")]
+    #[serde(rename = "favorites_count", default, deserialize_with = "de_default")]
     pub favorites_count: i32,
-    #[serde(rename = "last_update_date")]
+    #[serde(rename = "last_update_date", default, deserialize_with = "de_default")]
     pub last_update_date: i64,
-    #[serde(rename = "is_favorite")]
+    #[serde(rename = "is_favorite", default, deserialize_with = "de_default")]
     pub is_favorite: bool,
-    #[serde(rename = "is_private")]
+    #[serde(rename = "is_private", default, deserialize_with = "de_default")]
     pub is_private: bool,
+    #[serde(default, deserialize_with = "de_default")]
     pub releases: Vec<Release>,
 }
 

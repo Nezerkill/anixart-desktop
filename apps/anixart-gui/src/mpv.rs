@@ -1,17 +1,21 @@
 //! Встроенный плеер: libmpv render API рисует кадр в `GtkGLArea`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr;
 use std::rc::Rc;
 
 use gtk::prelude::*;
 
+use crate::upscale::{self, UpscaleMode};
+
 #[link(name = "mpv")]
 extern "C" {
     fn mpv_create() -> *mut c_void;
     fn mpv_initialize(ctx: *mut c_void) -> c_int;
     fn mpv_set_option_string(ctx: *mut c_void, name: *const c_char, data: *const c_char) -> c_int;
+    fn mpv_set_property_string(ctx: *mut c_void, name: *const c_char, data: *const c_char)
+        -> c_int;
     fn mpv_command(ctx: *mut c_void, args: *const *const c_char) -> c_int;
     fn mpv_terminate_destroy(ctx: *mut c_void);
     fn mpv_get_property_string(ctx: *mut c_void, name: *const c_char) -> *mut c_char;
@@ -26,6 +30,7 @@ extern "C" {
         callback: Option<extern "C" fn(*mut c_void)>,
         callback_ctx: *mut c_void,
     );
+    fn mpv_render_context_update(ctx: *mut c_void) -> u64;
     fn mpv_render_context_render(ctx: *mut c_void, params: *mut MpvRenderParam) -> c_int;
 }
 
@@ -54,6 +59,8 @@ const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
 const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
 const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
+const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const MPV_RENDER_UPDATE_FRAME: u64 = 1 << 0;
 const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 
 /// Ищет GL-функцию: сначала в загруженных библиотеках, затем через GLX/EGL.
@@ -94,6 +101,15 @@ unsafe fn gl_get_integerv(pname: u32, out: *mut i32) -> bool {
     true
 }
 
+/// Вызывает `glFlush`, чтобы команды libmpv гарантированно ушли в GPU до композитинга GTK.
+unsafe fn gl_flush() {
+    let pointer = resolve_gl(c"glFlush".as_ptr());
+    if !pointer.is_null() {
+        let function: unsafe extern "C" fn() = std::mem::transmute(pointer);
+        function();
+    }
+}
+
 struct UpdateContext {
     sender: async_channel::Sender<()>,
     counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -108,6 +124,14 @@ extern "C" fn update_callback(ctx: *mut c_void) {
     ctx.counter
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = ctx.sender.try_send(());
+}
+
+/// Параметры сетевого потока и стартовой позиции для `mpv`.
+#[derive(Debug, Clone, Default)]
+pub struct PlayOptions {
+    pub cookie: Option<String>,
+    pub referer: Option<String>,
+    pub start_seconds: Option<f64>,
 }
 
 struct MpvPlayer {
@@ -136,6 +160,61 @@ impl MpvPlayer {
             .into_owned();
         unsafe { mpv_free(value as *mut c_void) };
         Some(text)
+    }
+
+    fn set_property(&self, name: &str, value: &str) -> Result<(), String> {
+        let name_c = CString::new(name).map_err(|error| error.to_string())?;
+        let value_c = CString::new(value).map_err(|error| error.to_string())?;
+        let result = unsafe { mpv_set_property_string(self.mpv, name_c.as_ptr(), value_c.as_ptr()) };
+        if result < 0 {
+            Err(format!("mpv_set_property({name}): {result}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn load_media(&self, url: &str, options: &PlayOptions) -> Result<(), String> {
+        let referer = options.referer.as_deref().unwrap_or("");
+        let _ = self.set_property("referrer", referer);
+        match options.cookie.as_deref().filter(|value| !value.is_empty()) {
+            Some(cookie) => {
+                let _ = self.set_property("http-header-fields", &format!("Cookie: {cookie}"));
+            }
+            None => {
+                let _ = self.set_property("http-header-fields", "");
+            }
+        }
+        match options.start_seconds.filter(|seconds| *seconds > 1.0) {
+            Some(seconds) => {
+                let _ = self.set_property("start", &format!("{seconds:.2}"));
+            }
+            None => {
+                let _ = self.set_property("start", "none");
+                let _ = self.set_property("pause", "no");
+            }
+        }
+        self.command(&["loadfile", url])
+    }
+
+    fn apply_upscale(&self, mode: UpscaleMode, deband: bool) -> Result<(), String> {
+        let shaders = upscale::glsl_shaders_value(mode)?;
+        if mode == UpscaleMode::Off {
+            let _ = self.set_property("glsl-shaders", "");
+            let _ = self.set_property("scale", "bilinear");
+            let _ = self.set_property("cscale", "bilinear");
+            let _ = self.set_property("dscale", "mitchell");
+            let _ = self.set_property("correct-downscaling", "no");
+            let _ = self.set_property("sigmoid-upscaling", "no");
+        } else {
+            let _ = self.set_property("scale", "ewa_lanczossharp");
+            let _ = self.set_property("cscale", "ewa_lanczos");
+            let _ = self.set_property("dscale", "mitchell");
+            let _ = self.set_property("correct-downscaling", "yes");
+            let _ = self.set_property("sigmoid-upscaling", "yes");
+            self.set_property("glsl-shaders", &shaders)?;
+        }
+        let _ = self.set_property("deband", if deband { "yes" } else { "no" });
+        Ok(())
     }
 
     fn command(&self, args: &[&str]) -> Result<(), String> {
@@ -167,21 +246,38 @@ pub struct MpvSurface {
     pub root: gtk::Box,
     area: gtk::GLArea,
     player: Rc<RefCell<Option<MpvPlayer>>>,
-    pending: Rc<RefCell<Option<String>>>,
+    pending: Rc<RefCell<Option<(String, PlayOptions)>>>,
+    upscale: Rc<Cell<UpscaleMode>>,
+    deband: Rc<Cell<bool>>,
+    fbo_size: Rc<Cell<(i32, i32)>>,
     status: gtk::Label,
-    renders: Rc<std::cell::Cell<u64>>,
-    gl_ok: Rc<std::cell::Cell<bool>>,
+    renders: Rc<Cell<u64>>,
+    gl_ok: Rc<Cell<bool>>,
     updates: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MpvSurface {
-    pub fn new() -> Self {
+    pub fn new(initial_upscale: UpscaleMode, initial_deband: bool) -> Self {
+        let fbo_size = Rc::new(Cell::new((0i32, 0i32)));
         let area = gtk::GLArea::new();
         area.set_hexpand(true);
         area.set_vexpand(true);
         area.set_has_depth_buffer(false);
-        area.set_size_request(-1, 360);
+        // Отключаем auto_render: GTK сохраняет последний отрендеренный кадр в текстуре FBO,
+        // поэтому движение мыши/показ контролов/таймер на паузе не дёргают libmpv и не мерцают.
+        area.set_auto_render(false);
+        area.set_size_request(240, 135);
         area.add_css_class("view");
+        area.connect_resize({
+            let fbo_size = fbo_size.clone();
+            move |area, width, height| {
+                fbo_size.set((width.max(1), height.max(1)));
+                area.queue_render();
+            }
+        });
+        area.connect_map(|area| {
+            area.queue_render();
+        });
 
         let status = gtk::Label::new(Some(""));
         status.set_visible(false);
@@ -194,15 +290,19 @@ impl MpvSurface {
         root.append(&status);
 
         let player: Rc<RefCell<Option<MpvPlayer>>> = Rc::new(RefCell::new(None));
-        let pending: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let renders = Rc::new(std::cell::Cell::new(0u64));
-        let gl_ok = Rc::new(std::cell::Cell::new(false));
+        let pending: Rc<RefCell<Option<(String, PlayOptions)>>> = Rc::new(RefCell::new(None));
+        let upscale = Rc::new(Cell::new(initial_upscale));
+        let deband = Rc::new(Cell::new(initial_deband));
+        let renders = Rc::new(Cell::new(0u64));
+        let gl_ok = Rc::new(Cell::new(false));
         let updates = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let updates_for_player = updates.clone();
         area.connect_realize({
             let player = player.clone();
             let pending = pending.clone();
+            let upscale = upscale.clone();
+            let deband = deband.clone();
             let status = status.clone();
             let area = area.clone();
             move |_| {
@@ -214,18 +314,35 @@ impl MpvSurface {
                 }
                 let (sender, receiver) = async_channel::bounded(1);
                 let area_for_render = area.clone();
+                let player_for_update = player.clone();
                 glib::spawn_future_local(async move {
                     while receiver.recv().await.is_ok() {
-                        area_for_render.queue_render();
+                        let should_render = player_for_update
+                            .borrow()
+                            .as_ref()
+                            .map(|p| unsafe {
+                                (mpv_render_context_update(p.render) & MPV_RENDER_UPDATE_FRAME) != 0
+                            })
+                            .unwrap_or(false);
+                        if should_render {
+                            area_for_render.queue_render();
+                        }
                     }
                 });
                 match unsafe { create_player(sender, updates_for_player.clone()) } {
                     Ok(created) => {
+                        if let Err(error) = created.apply_upscale(upscale.get(), deband.get()) {
+                            eprintln!("mpv upscale init: {error}");
+                        }
                         *player.borrow_mut() = Some(created);
                         status.set_text("");
-                        if let Some(url) = pending.borrow_mut().take() {
+                        status.set_visible(false);
+                        if let Some((url, options)) = pending.borrow_mut().take() {
                             if let Some(player) = player.borrow().as_ref() {
-                                let _ = player.command(&["loadfile", &url]);
+                                if let Err(error) = player.load_media(&url, &options) {
+                                    status.set_text(&error);
+                                    status.set_visible(true);
+                                }
                             }
                         }
                     }
@@ -241,6 +358,7 @@ impl MpvSurface {
             let player = player.clone();
             let renders = renders.clone();
             let gl_ok = gl_ok.clone();
+            let fbo_size = fbo_size.clone();
             move |area, _context| {
                 renders.set(renders.get() + 1);
                 let mut fbo: i32 = 0;
@@ -249,9 +367,16 @@ impl MpvSurface {
                     return glib::Propagation::Stop;
                 }
                 gl_ok.set(true);
-                let scale = area.scale_factor();
-                let width = area.width().saturating_mul(scale).max(1);
-                let height = area.height().saturating_mul(scale).max(1);
+                let (rw, rh) = fbo_size.get();
+                let (width, height) = if rw > 0 && rh > 0 {
+                    (rw, rh)
+                } else {
+                    let scale = area.scale_factor();
+                    (
+                        area.width().saturating_mul(scale).max(1),
+                        area.height().saturating_mul(scale).max(1),
+                    )
+                };
                 if let Some(player) = player.borrow().as_ref() {
                     let mut fbo_param = MpvOpenglFbo {
                         fbo,
@@ -260,6 +385,7 @@ impl MpvSurface {
                         internal_format: 0,
                     };
                     let mut flip_y: i32 = 1;
+                    let mut block_for_target_time: c_int = 0;
                     let mut params = [
                         MpvRenderParam {
                             type_: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -270,12 +396,17 @@ impl MpvSurface {
                             data: &mut flip_y as *mut _ as *mut c_void,
                         },
                         MpvRenderParam {
+                            type_: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                            data: &mut block_for_target_time as *mut _ as *mut c_void,
+                        },
+                        MpvRenderParam {
                             type_: MPV_RENDER_PARAM_INVALID,
                             data: ptr::null_mut(),
                         },
                     ];
                     unsafe {
                         mpv_render_context_render(player.render, params.as_mut_ptr());
+                        gl_flush();
                     }
                 }
                 glib::Propagation::Stop
@@ -287,6 +418,9 @@ impl MpvSurface {
             area,
             player,
             pending,
+            upscale,
+            deband,
+            fbo_size,
             status,
             renders,
             gl_ok,
@@ -294,17 +428,38 @@ impl MpvSurface {
         }
     }
 
-    /// Загружает видео (если контекст ещё не готов, запомнит ссылку).
-    pub fn play(&self, url: &str) {
+    /// Переключает режим апскейлинга аниме в реальном времени (без перезапуска видео).
+    pub fn set_upscale(&self, mode: UpscaleMode) -> Result<(), String> {
+        self.upscale.set(mode);
+        if let Some(player) = self.player.borrow().as_ref() {
+            player.apply_upscale(mode, self.deband.get())?;
+            self.area.queue_render();
+        }
+        Ok(())
+    }
+
+    /// Переключает удаление бандинга (`deband`) в реальном времени.
+    pub fn set_deband(&self, enabled: bool) {
+        self.deband.set(enabled);
+        if let Some(player) = self.player.borrow().as_ref() {
+            let _ = player.set_property("deband", if enabled { "yes" } else { "no" });
+            self.area.queue_render();
+        }
+    }
+
+    /// Загружает видео с сетевыми заголовками и стартовой позицией.
+    pub fn play_with_options(&self, url: &str, options: PlayOptions) {
         match self.player.borrow().as_ref() {
             Some(player) => {
-                if let Err(error) = player.command(&["loadfile", url]) {
+                if let Err(error) = player.load_media(url, &options) {
                     self.status.set_text(&error);
+                    self.status.set_visible(true);
                 } else {
                     self.status.set_text("");
+                    self.status.set_visible(false);
                 }
             }
-            None => *self.pending.borrow_mut() = Some(url.to_owned()),
+            None => *self.pending.borrow_mut() = Some((url.to_owned(), options)),
         }
     }
 
@@ -337,10 +492,106 @@ impl MpvSurface {
         }
     }
 
+    /// Текущая громкость (0..130).
+    pub fn volume(&self) -> Option<f64> {
+        let player = self.player.borrow();
+        player.as_ref()?.property_f64("volume")
+    }
+
+    /// Устанавливает громкость (0..130).
+    pub fn set_volume(&self, volume: f64) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            let clamped = volume.clamp(0.0, 130.0);
+            let _ = player.set_property("volume", &format!("{clamped:.0}"));
+        }
+    }
+
+    /// Выключен ли звук.
+    pub fn is_muted(&self) -> Option<bool> {
+        let player = self.player.borrow();
+        Some(player.as_ref()?.property("mute")? == "yes")
+    }
+
+    pub fn toggle_mute(&self) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            let _ = player.command(&["cycle", "mute"]);
+        }
+    }
+
     pub fn stop(&self) {
+        *self.pending.borrow_mut() = None;
         if let Some(player) = self.player.borrow().as_ref() {
             let _ = player.command(&["stop"]);
         }
+    }
+
+    /// Сводка телеметрии GPU (AMD sysfs) и libmpv для оверлея разработчика.
+    pub fn dev_stats_text(&self) -> String {
+        let mut lines = Vec::with_capacity(8);
+
+        if let Some(gpu) = read_amd_gpu_stats() {
+            lines.push(gpu);
+        } else {
+            lines.push("GPU: телеметрия sysfs недоступна".to_owned());
+        }
+
+        let (fbo_w, fbo_h) = self.fbo_size.get();
+        let upscale = self.upscale.get();
+        let deband = if self.deband.get() { "on" } else { "off" };
+        let gsk = std::env::var("GSK_RENDERER").unwrap_or_else(|_| "auto".to_owned());
+
+        if let Some(player) = self.player.borrow().as_ref() {
+            let src_w = player.property("video-params/w").or_else(|| player.property("width")).unwrap_or_else(|| "?".to_owned());
+            let src_h = player.property("video-params/h").or_else(|| player.property("height")).unwrap_or_else(|| "?".to_owned());
+            let codec = player
+                .property("video-format")
+                .unwrap_or_else(|| "—".to_owned());
+            let hwdec = player
+                .property("hwdec-current")
+                .filter(|s| !s.is_empty() && s != "no")
+                .unwrap_or_else(|| "sw".to_owned());
+            let vf_fps = player
+                .property_f64("estimated-vf-fps")
+                .or_else(|| player.property_f64("container-fps"))
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "—".to_owned());
+            let drop_vo = player
+                .property("vo-drop-frame-count")
+                .unwrap_or_else(|| "0".to_owned());
+            let drop_dec = player
+                .property("decoder-drop-frame-count")
+                .unwrap_or_else(|| "0".to_owned());
+            let avsync = player
+                .property_f64("avsync")
+                .map(|v| format!("{:+.1} ms", v * 1000.0))
+                .unwrap_or_else(|| "—".to_owned());
+            let cache = player
+                .property_f64("demuxer-cache-duration")
+                .map(|v| format!("{v:.1} s"))
+                .unwrap_or_else(|| "—".to_owned());
+            let paused = if player.property("pause").as_deref() == Some("yes") {
+                " [PAUSE]"
+            } else {
+                ""
+            };
+
+            lines.push(format!("Video:   {src_w}×{src_h} → FBO {fbo_w}×{fbo_h} ({codec}, {hwdec}){paused}"));
+            lines.push(format!(
+                "Upscale: {} · Deband: {deband} · GSK: {gsk}",
+                upscale.label()
+            ));
+            lines.push(format!(
+                "FPS:     {vf_fps} · Drops: vo {drop_vo} / dec {drop_dec} · A/V: {avsync}"
+            ));
+            lines.push(format!(
+                "Buffer:  {cache} · GL renders: {}",
+                self.renders.get()
+            ));
+        } else {
+            lines.push("mpv:     не инициализирован".to_owned());
+        }
+
+        lines.join("\n")
     }
 
     /// Отладочная строка о текущем видео (для демо-режима).
@@ -371,6 +622,59 @@ impl MpvSurface {
     }
 }
 
+fn read_sysfs_u64(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Читает телеметрию AMD GPU из `/sys/class/drm/card*/device/` (без внешних утилит и root).
+fn read_amd_gpu_stats() -> Option<String> {
+    let drm = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in drm.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let Some(busy) = read_sysfs_u64(&dev.join("gpu_busy_percent")) else {
+            continue;
+        };
+
+        let mut parts = vec![format!("GPU:     {busy}%")];
+
+        if let (Some(used), Some(total)) = (
+            read_sysfs_u64(&dev.join("mem_info_vram_used")),
+            read_sysfs_u64(&dev.join("mem_info_vram_total")),
+        ) {
+            let used_mib = used as f64 / (1024.0 * 1024.0);
+            let total_gib = total as f64 / (1024.0 * 1024.0 * 1024.0);
+            if used_mib >= 1024.0 {
+                parts.push(format!("VRAM {:.2}/{total_gib:.1} GB", used_mib / 1024.0));
+            } else {
+                parts.push(format!("VRAM {used_mib:.0} MB/{total_gib:.1} GB"));
+            }
+        }
+
+        if let Ok(hwmons) = std::fs::read_dir(dev.join("hwmon")) {
+            if let Some(hw) = hwmons.flatten().next() {
+                let hpath = hw.path();
+                if let Some(temp_milli) = read_sysfs_u64(&hpath.join("temp1_input")) {
+                    parts.push(format!("{} °C", temp_milli / 1000));
+                }
+                if let Some(power_micro) = read_sysfs_u64(&hpath.join("power1_average")) {
+                    parts.push(format!("{} W", power_micro / 1_000_000));
+                }
+                if let Some(freq_hz) = read_sysfs_u64(&hpath.join("freq1_input")) {
+                    parts.push(format!("{} MHz", freq_hz / 1_000_000));
+                }
+            }
+        }
+
+        return Some(parts.join(" · "));
+    }
+    None
+}
+
 unsafe fn create_player(
     update_sender: async_channel::Sender<()>,
     counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -383,11 +687,14 @@ unsafe fn create_player(
     }
     for (name, value) in [
         ("vo", "libmpv"),
+        ("video-timing-offset", "0"),
         // Заполнять кадр целиком (обрезая поля), чтобы не было чёрных полос.
         ("panscan", "1.0"),
         ("idle", "yes"),
         ("keep-open", "yes"),
-        ("hwdec", "auto-safe"),
+        // auto-copy использует аппаратный декодер VA-API без гонок EGLImage-поверхностей в GtkGLArea.
+        ("hwdec", "auto-copy"),
+        ("video-sync", "audio"),
         ("input-default-bindings", "no"),
         ("input-vo-keyboard", "no"),
     ] {
@@ -398,6 +705,8 @@ unsafe fn create_player(
             return Err("mpv: не удалось задать опцию".to_owned());
         }
     }
+    // 16-битный буфер (нативный FP16 на AMD RDNA) — предотвращает бандинг в многопроходных шейдерах.
+    let _ = mpv_set_option_string(mpv, c"fbo-format".as_ptr(), c"rgba16f".as_ptr());
     if std::env::var("ANIXART_DEMO_VIDEO").is_ok() {
         let _ = mpv_set_option_string(mpv, c"terminal".as_ptr(), c"yes".as_ptr());
         let _ = mpv_set_option_string(mpv, c"msg-level".as_ptr(), c"all=v".as_ptr());

@@ -27,10 +27,82 @@ fn write_config(value: &serde_json::Value) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(
-        path,
-        serde_json::to_string_pretty(value).unwrap_or_default(),
-    );
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let content = serde_json::to_string_pretty(value).unwrap_or_default();
+    if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Загружает сохранённую тему (`"system"`, `"light"`, `"dark"`, `"amoled"`, `"catppuccin"`, `"nord"`, `"sakura"`, `"matugen-dark"`, `"matugen-light"`).
+pub fn load_theme() -> Option<String> {
+    read_config()
+        .get("theme")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Сохраняет выбранную тему.
+pub fn save_theme(theme: &str) {
+    let mut value = read_config();
+    value["theme"] = serde_json::json!(theme);
+    write_config(&value);
+}
+
+/// Загружает схему `matugen` (например, `"scheme-tonal-spot"`).
+pub fn load_matugen_scheme() -> Option<String> {
+    read_config()
+        .get("matugen_scheme")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Сохраняет схему `matugen`.
+pub fn save_matugen_scheme(scheme: &str) {
+    let mut value = read_config();
+    value["matugen_scheme"] = serde_json::json!(scheme);
+    write_config(&value);
+}
+
+/// Загружает сохранённый режим апскейлинга (`"off"`, `"1080p"`, `"2k"`, `"4k"`).
+pub fn load_upscale() -> Option<String> {
+    read_config()
+        .get("upscale")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Сохраняет режим апскейлинга.
+pub fn save_upscale(mode: &str) {
+    let mut value = read_config();
+    value["upscale"] = serde_json::json!(mode);
+    write_config(&value);
+}
+
+/// Загружает настройку удаления бандинга (`deband`).
+pub fn load_deband() -> Option<bool> {
+    read_config().get("deband").and_then(serde_json::Value::as_bool)
+}
+
+/// Сохраняет настройку удаления бандинга (`deband`).
+pub fn save_deband(enabled: bool) {
+    let mut value = read_config();
+    value["deband"] = serde_json::json!(enabled);
+    write_config(&value);
+}
+
+/// Загружает настройку оверлея статистики разработчика.
+pub fn load_dev_overlay() -> Option<bool> {
+    read_config()
+        .get("dev_overlay")
+        .and_then(serde_json::Value::as_bool)
+}
+
+/// Сохраняет настройку оверлея статистики разработчика.
+pub fn save_dev_overlay(enabled: bool) {
+    let mut value = read_config();
+    value["dev_overlay"] = serde_json::json!(enabled);
+    write_config(&value);
 }
 
 /// Загружает сохранённый базовый URL.

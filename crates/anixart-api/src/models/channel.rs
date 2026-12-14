@@ -1,21 +1,28 @@
 use serde::{Deserialize, Serialize};
 
+use super::domain::de_default;
+
 /// Канал (блог-издатель статей).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Channel {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub description: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub avatar: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub cover: String,
-    #[serde(rename = "article_count")]
+    #[serde(rename = "article_count", default, deserialize_with = "de_default")]
     pub article_count: i32,
-    #[serde(rename = "is_subscribed")]
+    #[serde(rename = "is_subscribed", default, deserialize_with = "de_default")]
     pub is_subscribed: bool,
-    #[serde(rename = "is_verified")]
+    #[serde(rename = "is_verified", default, deserialize_with = "de_default")]
     pub is_verified: bool,
-    #[serde(rename = "is_blog")]
+    #[serde(rename = "is_blog", default, deserialize_with = "de_default")]
     pub is_blog: bool,
     #[serde(rename = "subscriber_count")]
     pub subscriber_count: Option<i64>,
@@ -108,6 +115,18 @@ mod tests {
         assert_eq!(channel.title, "Канал");
         assert!(channel.is_subscribed);
         assert_eq!(channel.article_count, 3);
+    }
+
+    #[test]
+    fn parses_channel_with_null_strings() {
+        let channel: Channel = serde_json::from_str(
+            r#"{"id":2,"title":"Канал","description":null,"avatar":null,"cover":null,"article_count":null,"is_subscribed":null}"#,
+        )
+        .unwrap();
+        assert_eq!(channel.title, "Канал");
+        assert!(channel.description.is_empty());
+        assert!(channel.avatar.is_empty());
+        assert!(channel.cover.is_empty());
     }
 
     #[test]

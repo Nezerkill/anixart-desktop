@@ -9,126 +9,243 @@ use anixart_api::models::{
 use anixart_api::ApiClient;
 use libadwaita as adw;
 
-use crate::{runtime, state::AppState};
+use crate::{images, runtime, state::AppState};
 
 async fn fetch_channels(
     client: &ApiClient,
     page: u32,
+    only_subscribed: bool,
 ) -> Result<PageableResponse<Channel>, String> {
+    let filter = ChannelsFilterRequest {
+        is_subscribed: only_subscribed.then_some(true),
+        ..ChannelsFilterRequest::default()
+    };
     ChannelApi::new(client)
-        .channels(page, &ChannelsFilterRequest::default())
+        .channels(page, &filter)
         .await
         .map_err(|error| error.to_string())
 }
 
-fn channel_row(channel: &Channel) -> gtk::Widget {
-    let row = gtk::ListBoxRow::new();
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    line.set_margin_top(8);
-    line.set_margin_bottom(8);
-    line.set_margin_start(12);
-    line.set_margin_end(12);
+fn channel_card(channel: &Channel, on_open: &Rc<dyn Fn(i64)>) -> gtk::Widget {
+    let avatar = adw::Avatar::new(48, Some(&channel.title), true);
+    if !channel.avatar.is_empty() {
+        let av = avatar.clone();
+        images::load_texture(&channel.avatar, 48, 48, move |texture| {
+            av.set_custom_image(Some(&texture));
+        });
+    }
+
+    let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let label = gtk::Label::new(Some(&channel.title));
+    label.add_css_class("heading");
     label.set_xalign(0.0);
-    label.set_hexpand(true);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let subscribed = gtk::Label::new(Some(if channel.is_subscribed {
-        "подписан"
-    } else {
-        ""
-    }));
-    subscribed.add_css_class("caption");
-    line.append(&label);
-    line.append(&subscribed);
-    row.set_child(Some(&line));
-    row.set_widget_name(&channel.id.to_string());
-    row.upcast()
+    title_row.append(&label);
+    if channel.is_verified {
+        let verified = gtk::Image::from_icon_name("emblem-ok-symbolic");
+        verified.set_tooltip_text(Some("Подтверждённый канал"));
+        title_row.append(&verified);
+    }
+
+    let meta_text = match channel.subscriber_count {
+        Some(subs) if subs > 0 => format!("подписчиков {subs} · статей {}", channel.article_count),
+        _ => format!("статей {}", channel.article_count),
+    };
+    let meta = gtk::Label::new(Some(&meta_text));
+    meta.add_css_class("caption");
+    meta.add_css_class("dim-label");
+    meta.set_xalign(0.0);
+
+    let head_text = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    head_text.set_hexpand(true);
+    head_text.set_valign(gtk::Align::Center);
+    head_text.append(&title_row);
+    head_text.append(&meta);
+
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    top.append(&avatar);
+    top.append(&head_text);
+    if channel.is_subscribed {
+        let subscribed = gtk::Label::new(Some("Подписан"));
+        subscribed.add_css_class("sub-pill");
+        subscribed.set_valign(gtk::Align::Start);
+        top.append(&subscribed);
+    }
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    body.append(&top);
+
+    let desc_collapsed: String = channel
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !desc_collapsed.is_empty() {
+        let desc = gtk::Label::new(Some(&desc_collapsed));
+        desc.add_css_class("caption");
+        desc.add_css_class("dim-label");
+        desc.set_xalign(0.0);
+        desc.set_wrap(true);
+        desc.set_lines(2);
+        desc.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        body.append(&desc);
+    }
+
+    let button = gtk::Button::new();
+    button.add_css_class("flat");
+    button.add_css_class("card");
+    button.add_css_class("grid-card");
+    button.set_child(Some(&body));
+    button.connect_clicked({
+        let on_open = on_open.clone();
+        let id = channel.id;
+        move |_| on_open(id)
+    });
+    button.upcast()
 }
 
-/// Список каналов с созданием новых.
+/// Список каналов в виде 2-колоночной сетки карточек с фильтром и созданием новых.
 pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
+    let only_subscribed = Rc::new(Cell::new(false));
+
+    let tab_all = gtk::Button::with_label("Все каналы");
+    tab_all.add_css_class("flat");
+    tab_all.add_css_class("segmented-btn");
+    tab_all.add_css_class("segmented-btn-active");
+    let tab_sub = gtk::Button::with_label("Мои подписки");
+    tab_sub.add_css_class("flat");
+    tab_sub.add_css_class("segmented-btn");
+
+    let filter_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    filter_bar.add_css_class("segmented-bar");
+    filter_bar.append(&tab_all);
+    filter_bar.append(&tab_sub);
+
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
     let create = gtk::Button::with_label("Создать канал");
     create.add_css_class("pill");
-    create.set_halign(gtk::Align::Center);
-    create.set_margin_top(8);
+    create.add_css_class("suggested-action");
+    create.set_valign(gtk::Align::Center);
 
-    let list = gtk::ListBox::new();
-    list.set_selection_mode(gtk::SelectionMode::None);
-    list.add_css_class("boxed-list");
-    list.set_margin_start(12);
-    list.set_margin_end(12);
-    list.connect_row_activated(move |_, row| {
-        if let Ok(id) = row.widget_name().parse() {
-            on_open(id);
-        }
-    });
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    toolbar.set_margin_top(12);
+    toolbar.set_margin_start(16);
+    toolbar.set_margin_end(16);
+    toolbar.append(&filter_bar);
+    toolbar.append(&spacer);
+    toolbar.append(&create);
+
+    let grid = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .row_spacing(12)
+        .column_spacing(12)
+        .homogeneous(true)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(8)
+        .build();
 
     let more = gtk::Button::with_label("Показать ещё");
     more.add_css_class("pill");
     more.set_halign(gtk::Align::Center);
     more.set_visible(false);
     let status = gtk::Label::new(None);
+    status.add_css_class("dim-label");
     status.set_wrap(true);
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.append(&create);
-    content.append(&list);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    content.set_margin_bottom(24);
+    content.append(&toolbar);
+    content.append(&grid);
     content.append(&more);
     content.append(&status);
-    let scroller = gtk::ScrolledWindow::builder()
+    let clamp = adw::Clamp::builder()
+        .maximum_size(1080)
+        .tightening_threshold(680)
         .child(&content)
+        .build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&clamp)
         .vexpand(true)
         .build();
 
     let current_page = Rc::new(Cell::new(0u32));
     let total_pages = Rc::new(Cell::new(0i32));
     let loading = Rc::new(Cell::new(false));
+    let generation = Rc::new(Cell::new(0u64));
 
     let load: Rc<dyn Fn(u32)> = {
         let state = state.clone();
-        let list = list.clone();
+        let grid = grid.clone();
         let more = more.clone();
         let status = status.clone();
         let current_page = current_page.clone();
         let total_pages = total_pages.clone();
         let loading = loading.clone();
+        let generation = generation.clone();
+        let only_subscribed = only_subscribed.clone();
+        let on_open = on_open.clone();
         Rc::new(move |page: u32| {
-            if loading.replace(true) {
+            if page != 0 && loading.get() {
                 return;
             }
-            if page == 0 {
-                while let Some(child) = list.first_child() {
-                    list.remove(&child);
+            let expected_gen = if page == 0 {
+                let next = generation.get().wrapping_add(1);
+                generation.set(next);
+                while let Some(child) = grid.first_child() {
+                    grid.remove(&child);
                 }
-            }
+                more.set_visible(false);
+                status.set_text("Загрузка…");
+                next
+            } else {
+                generation.get()
+            };
+            loading.set(true);
             more.set_sensitive(false);
+            let sub_only = only_subscribed.get();
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
                 let result = match client {
-                    Ok(client) => fetch_channels(&client, page).await,
+                    Ok(client) => fetch_channels(&client, page, sub_only).await,
                     Err(error) => Err(error.to_string()),
                 };
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
-                let list = list.clone();
+                let grid = grid.clone();
                 let more = more.clone();
                 let status = status.clone();
                 let current_page = current_page.clone();
                 let total_pages = total_pages.clone();
                 let loading = loading.clone();
+                let generation = generation.clone();
+                let on_open = on_open.clone();
                 async move {
-                    match receiver.recv().await {
+                    let received = receiver.recv().await;
+                    if generation.get() != expected_gen {
+                        return;
+                    }
+                    loading.set(false);
+                    match received {
                         Ok(Ok(response)) => {
                             current_page.set(page);
                             total_pages.set(response.total_page_count);
                             for channel in &response.content {
-                                list.append(&channel_row(channel));
+                                grid.insert(&channel_card(channel, &on_open), -1);
                             }
                             more.set_visible(i64::from(page) + 1 < i64::from(total_pages.get()));
                             more.set_sensitive(true);
-                            status.set_text("");
+                            if page == 0 && response.content.is_empty() {
+                                status.set_text("Каналов пока нет");
+                            } else {
+                                status.set_text("");
+                            }
                         }
                         Ok(Err(message)) => {
                             status.set_text(&message);
@@ -136,11 +253,39 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                         }
                         Err(_) => {}
                     }
-                    loading.set(false);
                 }
             });
         })
     };
+
+    tab_all.connect_clicked({
+        let tab_all = tab_all.clone();
+        let tab_sub = tab_sub.clone();
+        let only_subscribed = only_subscribed.clone();
+        let load = load.clone();
+        move |_| {
+            if !only_subscribed.replace(false) {
+                return;
+            }
+            tab_all.add_css_class("segmented-btn-active");
+            tab_sub.remove_css_class("segmented-btn-active");
+            load(0);
+        }
+    });
+    tab_sub.connect_clicked({
+        let tab_all = tab_all.clone();
+        let tab_sub = tab_sub.clone();
+        let only_subscribed = only_subscribed.clone();
+        let load = load.clone();
+        move |_| {
+            if only_subscribed.replace(true) {
+                return;
+            }
+            tab_sub.add_css_class("segmented-btn-active");
+            tab_all.remove_css_class("segmented-btn-active");
+            load(0);
+        }
+    });
 
     create.connect_clicked({
         let state = state.clone();
@@ -210,14 +355,7 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
     content.append(&meta);
     content.append(&actions);
     content.append(&status);
-    let scroller = gtk::ScrolledWindow::builder()
-        .child(&content)
-        .vexpand(true)
-        .build();
-    let page = adw::NavigationPage::builder()
-        .title("Канал")
-        .child(&scroller)
-        .build();
+    let page = super::style::detail_page("Канал", &content);
 
     let current: Rc<RefCell<Option<Channel>>> = Rc::new(RefCell::new(None));
     let load: Rc<dyn Fn()> = {

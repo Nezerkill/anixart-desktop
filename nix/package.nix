@@ -4,6 +4,8 @@
   rustPlatform,
   pkg-config,
   wrapGAppsHook4,
+  makeDesktopItem,
+  copyDesktopItems,
   gtk4,
   libadwaita,
   mpv,
@@ -20,6 +22,7 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     wrapGAppsHook4
+    copyDesktopItems
   ];
   buildInputs = [
     gtk4
@@ -27,6 +30,35 @@ rustPlatform.buildRustPackage {
     mpv
     sqlite
   ];
+
+  desktopItems = [
+    (makeDesktopItem {
+      name = "com.swiftsoft.anixartd.desktop";
+      desktopName = "AnixArt";
+      genericName = "Anime Client";
+      comment = "AnixArt desktop client (GTK4 + libmpv)";
+      exec = "anixart-gui";
+      icon = "com.swiftsoft.anixartd.desktop";
+      categories = [
+        "AudioVideo"
+        "Video"
+        "Player"
+        "GTK"
+      ];
+      keywords = [
+        "anime"
+        "anixart"
+        "video"
+        "player"
+      ];
+      startupWMClass = "com.swiftsoft.anixartd.desktop";
+    })
+  ];
+
+  postInstall = ''
+    install -Dm644 apps/anixart-gui/assets/com.swiftsoft.anixartd.desktop.svg \
+      $out/share/icons/hicolor/scalable/apps/com.swiftsoft.anixartd.desktop.svg
+  '';
 
   # Юнит-тесты с GTK/mpv требуют графического окружения и в песочнице не нужны.
   doCheck = false;

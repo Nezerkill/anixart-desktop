@@ -21,8 +21,17 @@ struct GooglePending {
 
 /// Экран входа. При успехе токен сохраняется и вызывается `on_success`.
 pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -> gtk::Box {
+    let brand_icon = gtk::Image::from_icon_name("starred-symbolic");
+    brand_icon.set_pixel_size(40);
+    brand_icon.add_css_class("accent");
+
     let title = gtk::Label::new(Some("AnixArt"));
     title.add_css_class("title-1");
+
+    let subtitle = gtk::Label::new(Some("Нативный десктопный клиент"));
+    subtitle.add_css_class("caption");
+    subtitle.add_css_class("dim-label");
+    subtitle.set_margin_bottom(6);
 
     let login = gtk::Entry::builder().placeholder_text("Логин").build();
     let password = gtk::PasswordEntry::builder()
@@ -30,6 +39,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
         .build();
     let submit = gtk::Button::with_label("Войти");
     submit.add_css_class("suggested-action");
+    submit.add_css_class("pill");
     let google = gtk::Button::with_label("Войти через Google");
     google.add_css_class("pill");
     let spinner = gtk::Spinner::new();
@@ -87,10 +97,13 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
     restore_box.append(&restore_submit);
 
     let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    form.add_css_class("login-card");
     form.set_halign(gtk::Align::Center);
     form.set_valign(gtk::Align::Center);
-    form.set_width_request(340);
+    form.set_width_request(380);
+    form.append(&brand_icon);
     form.append(&title);
+    form.append(&subtitle);
     form.append(&login);
     form.append(&password);
     form.append(&submit);
@@ -104,6 +117,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
     let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
     container.set_hexpand(true);
     container.set_vexpand(true);
+    container.set_valign(gtk::Align::Center);
     container.append(&form);
 
     let pending: Rc<RefCell<GooglePending>> = Rc::new(RefCell::new(GooglePending::default()));

@@ -98,8 +98,108 @@ pub struct Profile {
     #[serde(rename = "watched_time", alias = "watchedTime")]
     #[serde(default, deserialize_with = "de_default")]
     pub watched_time: i64,
+    #[serde(rename = "last_activity_time", alias = "lastActivityTime")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub last_activity_time: i64,
+    #[serde(rename = "vk_page", alias = "vkPage")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub vk_page: String,
+    #[serde(rename = "tg_page", alias = "tgPage")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub tg_page: String,
+    #[serde(rename = "inst_page", alias = "instPage")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub inst_page: String,
+    #[serde(rename = "tt_page", alias = "ttPage")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub tt_page: String,
+    #[serde(rename = "discord_page", alias = "discordPage")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub discord_page: String,
+    pub badge: Option<Badge>,
+    #[serde(rename = "badges_preview", alias = "badgesPreview")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub badges_preview: Vec<Badge>,
+    #[serde(rename = "preferred_genres", alias = "preferredGenres")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub preferred_genres: Vec<ProfilePreference>,
+    #[serde(rename = "preferred_audiences", alias = "preferredAudiences")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub preferred_audiences: Vec<ProfilePreference>,
+    #[serde(rename = "preferred_themes", alias = "preferredThemes")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub preferred_themes: Vec<ProfilePreference>,
+    #[serde(rename = "watch_dynamics", alias = "watchDynamics")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub watch_dynamics: Vec<WatchDynamic>,
+    #[serde(default, deserialize_with = "de_default")]
+    pub history: Vec<Release>,
+    #[serde(default, deserialize_with = "de_default")]
+    pub votes: Vec<Release>,
     #[serde(rename = "friends_preview", alias = "friendsPreview")]
+    #[serde(default, deserialize_with = "de_default")]
     pub friends_preview: Vec<ProfileBrief>,
+}
+
+/// Значок (бейдж) профиля.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Badge {
+    #[serde(default, deserialize_with = "de_default")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_default")]
+    pub rarity: String,
+    #[serde(rename = "image_url", alias = "imageUrl")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub image_url: String,
+    #[serde(rename = "image_small_url", alias = "imageSmallUrl")]
+    pub image_small_url: Option<String>,
+    #[serde(rename = "image_preview_url", alias = "imagePreviewUrl")]
+    pub image_preview_url: Option<String>,
+}
+
+impl Badge {
+    /// Возвращает URL растровой иконки значка (пропуская `.json` Lottie-анимации).
+    #[must_use]
+    pub fn icon_url(&self) -> Option<&str> {
+        let candidates = [
+            self.image_small_url.as_deref(),
+            self.image_preview_url.as_deref(),
+            Some(self.image_url.as_str()),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|url| !url.is_empty() && !url.ends_with(".json"))
+    }
+}
+
+/// Элемент предпочтений профиля (жанр / аудитория / тематика + процент).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProfilePreference {
+    #[serde(default, deserialize_with = "de_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
+    pub percentage: f64,
+}
+
+/// Точка графика «Динамика просмотра серий» за один день.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WatchDynamic {
+    #[serde(default, deserialize_with = "de_default")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_default")]
+    pub day: i32,
+    #[serde(default, deserialize_with = "de_default")]
+    pub count: i64,
+    #[serde(default, deserialize_with = "de_default")]
+    pub timestamp: i64,
 }
 
 /// Краткий профиль друга.
@@ -148,8 +248,12 @@ pub struct Release {
     #[serde(rename = "vote_count", alias = "voteCount")]
     #[serde(default, deserialize_with = "de_default")]
     pub vote_count: i32,
+    #[serde(rename = "episodes_released", alias = "episodesReleased")]
+    pub episodes_released: Option<i32>,
     #[serde(rename = "episodes_total", alias = "episodesTotal")]
     pub episodes_total: Option<i32>,
+    #[serde(default, deserialize_with = "de_default")]
+    pub studio: String,
     #[serde(default, deserialize_with = "de_default")]
     pub year: String,
     #[serde(default, deserialize_with = "de_default")]
@@ -167,6 +271,14 @@ pub struct Release {
     #[serde(rename = "completed_count", alias = "completedCount")]
     #[serde(default, deserialize_with = "de_default")]
     pub completed_count: i32,
+    #[serde(rename = "your_vote", alias = "yourVote")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub your_vote: i32,
+    #[serde(rename = "last_view_timestamp", alias = "lastViewTimestamp")]
+    #[serde(default, deserialize_with = "de_default")]
+    pub last_view_timestamp: i64,
+    #[serde(rename = "last_view_episode", alias = "lastViewEpisode")]
+    pub last_view_episode: Option<Box<Episode>>,
 }
 
 /// Эпизод релиза. Часть полей camelCase, часть snake_case — как отдаёт сервер.
@@ -345,5 +457,35 @@ mod tests {
         let e: Episode = serde_json::from_str("{}").unwrap();
         assert_eq!(e.id, 0);
         assert!(e.url.is_empty());
+    }
+
+    #[test]
+    fn profile_extended_fields_and_badge_icon_url() {
+        let p: Profile = serde_json::from_str(
+            r#"{
+                "id": 42,
+                "login": "Nezerkill",
+                "status": "I use arch btw",
+                "tg_page": "nezerkill",
+                "preferred_genres": [{"name": "драма", "percentage": 10.0}],
+                "preferred_audiences": null,
+                "watch_dynamics": [{"id": 1, "day": 10, "count": 2, "timestamp": 1733788800}],
+                "badge": {
+                    "id": 23,
+                    "name": "Тыковка",
+                    "image_url": "https://s3.anixmirai.com/badges/a.json",
+                    "image_preview_url": "https://s3.anixmirai.com/badges/a.png"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(p.tg_page, "nezerkill");
+        assert_eq!(p.preferred_genres.len(), 1);
+        assert!(p.preferred_audiences.is_empty());
+        assert_eq!(p.watch_dynamics[0].count, 2);
+        assert_eq!(
+            p.badge.as_ref().and_then(Badge::icon_url),
+            Some("https://s3.anixmirai.com/badges/a.png")
+        );
     }
 }

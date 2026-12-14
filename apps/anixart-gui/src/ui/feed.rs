@@ -3,11 +3,12 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use anixart_api::endpoints::FeedApi;
-use anixart_api::models::{Article, PageableResponse};
+use anixart_api::models::{Article, ArticleData, PageableResponse};
 use anixart_api::ApiClient;
 use libadwaita as adw;
 
-use crate::{runtime, state::AppState};
+use crate::ui::style;
+use crate::{images, runtime, state::AppState};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -27,86 +28,211 @@ async fn fetch(
     result.map_err(|error| error.to_string())
 }
 
-fn article_row(article: &Article, on_open: &Rc<dyn Fn(i64)>) -> gtk::Widget {
-    let row = gtk::ListBoxRow::new();
-    row.set_activatable(false);
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    content.set_margin_top(10);
-    content.set_margin_bottom(10);
-    content.set_margin_start(12);
-    content.set_margin_end(12);
+fn first_media_url(article: &Article) -> Option<String> {
+    let payload = article.payload.as_ref()?;
+    for block in &payload.blocks {
+        if let ArticleData::Media(media) = block.typed() {
+            if let Some(item) = media.items.into_iter().find(|m| !m.url.is_empty()) {
+                return Some(item.url);
+            }
+        }
+    }
+    None
+}
 
-    let author = article
-        .author
-        .as_ref()
-        .map(|author| author.login.as_str())
-        .unwrap_or("неизвестно");
-    let channel = article
+fn format_post_date(epoch: i64) -> String {
+    if epoch <= 0 {
+        return String::new();
+    }
+    glib::DateTime::from_unix_local(epoch)
+        .ok()
+        .and_then(|dt| dt.format("%d.%m.%Y %H:%M").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
+fn article_card(article: &Article, on_open: &Rc<dyn Fn(i64)>) -> gtk::Widget {
+    let channel_title = article
         .channel
         .as_ref()
-        .map(|channel| channel.title.as_str())
-        .unwrap_or("");
-    let header_text = if channel.is_empty() {
-        format!("@{author}")
-    } else {
-        format!("@{author} · {channel}")
-    };
-    let header = gtk::Label::new(Some(&header_text));
-    header.add_css_class("caption-heading");
-    header.set_xalign(0.0);
+        .map(|c| c.title.trim())
+        .filter(|s| !s.is_empty());
+    let author_login = article
+        .author
+        .as_ref()
+        .map(|a| a.login.trim())
+        .filter(|s| !s.is_empty());
 
-    let text = article
+    let primary_name = channel_title
+        .or(author_login)
+        .unwrap_or("Запись")
+        .to_owned();
+    let date_text = format_post_date(article.creation_date);
+    let secondary = match (channel_title, author_login, date_text.is_empty()) {
+        (Some(_), Some(author), false) => format!("@{author} · {date_text}"),
+        (Some(_), Some(author), true) => format!("@{author}"),
+        (_, _, false) => date_text,
+        _ => String::new(),
+    };
+
+    let avatar_url = article
+        .channel
+        .as_ref()
+        .map(|c| c.avatar.as_str())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            article
+                .author
+                .as_ref()
+                .map(|a| a.avatar.as_str())
+                .filter(|u| !u.is_empty())
+        });
+
+    let avatar = adw::Avatar::new(38, Some(&primary_name), true);
+    if let Some(url) = avatar_url {
+        let av = avatar.clone();
+        images::load_texture(url, 38, 38, move |texture| {
+            av.set_custom_image(Some(&texture));
+        });
+    }
+
+    let name_label = gtk::Label::new(Some(&primary_name));
+    name_label.add_css_class("heading");
+    name_label.set_xalign(0.0);
+    name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+    let header_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    header_text.set_hexpand(true);
+    header_text.set_valign(gtk::Align::Center);
+    header_text.append(&name_label);
+    if !secondary.is_empty() {
+        let sub = gtk::Label::new(Some(&secondary));
+        sub.add_css_class("caption");
+        sub.add_css_class("dim-label");
+        sub.set_xalign(0.0);
+        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        header_text.append(&sub);
+    }
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    header.append(&avatar);
+    header.append(&header_text);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    card.add_css_class("card");
+    card.add_css_class("feed-card");
+    card.append(&header);
+
+    let raw_text = article
         .payload
         .as_ref()
-        .map(|payload| payload.preview(600))
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "Без текста".to_owned());
-    let body = gtk::Label::new(Some(&text));
-    body.set_wrap(true);
-    body.set_xalign(0.0);
-    body.set_selectable(true);
+        .map(|payload| payload.text())
+        .unwrap_or_default();
+    let cleaned = style::clean_html(&raw_text);
+    let preview = truncate_chars(&cleaned, 460);
+    if !preview.is_empty() {
+        let body = gtk::Label::new(Some(&preview));
+        body.set_wrap(true);
+        body.set_xalign(0.0);
+        body.set_selectable(true);
+        card.append(&body);
+    }
 
-    let meta = gtk::Label::new(Some(&format!(
-        "♥ {} · 💬 {} · репостов {}",
-        article.vote_count, article.comment_count, article.repost_count
-    )));
-    meta.add_css_class("caption");
-    meta.set_xalign(0.0);
+    if let Some(url) = first_media_url(article) {
+        let pic = gtk::Picture::new();
+        pic.set_size_request(-1, 260);
+        pic.set_content_fit(gtk::ContentFit::Cover);
+        pic.set_overflow(gtk::Overflow::Hidden);
+        pic.add_css_class("feed-media");
+        images::load(&url, &pic);
+        let media_btn = gtk::Button::new();
+        media_btn.add_css_class("flat");
+        media_btn.set_child(Some(&pic));
+        media_btn.connect_clicked({
+            let on_open = on_open.clone();
+            let id = article.id;
+            move |_| on_open(id)
+        });
+        card.append(&media_btn);
+    }
 
-    content.append(&header);
-    content.append(&body);
-    content.append(&meta);
-    row.set_child(Some(&content));
-    row.set_widget_name(&article.id.to_string());
-    row.set_activatable(true);
-    row.connect_activate({
+    let stats_box = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    stats_box.set_hexpand(true);
+    stats_box.set_valign(gtk::Align::Center);
+    for (icon_name, value) in [
+        ("emblem-favorite-symbolic", i64::from(article.vote_count)),
+        ("mail-reply-sender-symbolic", article.comment_count),
+        ("media-playlist-repeat-symbolic", article.repost_count),
+    ] {
+        let item = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let icon = gtk::Image::from_icon_name(icon_name);
+        icon.set_pixel_size(14);
+        icon.add_css_class("dim-label");
+        let num = gtk::Label::new(Some(&value.to_string()));
+        num.add_css_class("caption");
+        num.add_css_class("dim-label");
+        item.append(&icon);
+        item.append(&num);
+        stats_box.append(&item);
+    }
+
+    let read_btn = gtk::Button::with_label("Открыть");
+    read_btn.add_css_class("flat");
+    read_btn.add_css_class("caption");
+    read_btn.add_css_class("accent");
+    read_btn.connect_clicked({
         let on_open = on_open.clone();
         let id = article.id;
         move |_| on_open(id)
     });
-    row.upcast()
+
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    footer.append(&stats_box);
+    footer.append(&read_btn);
+    card.append(&footer);
+
+    card.upcast()
 }
 
 fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
-    let list = gtk::ListBox::new();
-    list.set_selection_mode(gtk::SelectionMode::None);
-    list.set_margin_start(12);
-    list.set_margin_end(12);
-    list.set_margin_bottom(12);
+    let cards = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    cards.set_margin_start(16);
+    cards.set_margin_end(16);
+    cards.set_margin_top(6);
 
     let more = gtk::Button::with_label("Показать ещё");
     more.add_css_class("pill");
     more.set_halign(gtk::Align::Center);
+    more.set_margin_top(6);
     more.set_visible(false);
+
     let status = gtk::Label::new(None);
+    status.add_css_class("dim-label");
     status.set_wrap(true);
+    status.set_margin_top(12);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.append(&list);
+    content.set_margin_bottom(24);
+    content.append(&cards);
     content.append(&more);
     content.append(&status);
-    let scroller = gtk::ScrolledWindow::builder()
+
+    let clamp = adw::Clamp::builder()
+        .maximum_size(760)
+        .tightening_threshold(540)
         .child(&content)
+        .build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&clamp)
         .vexpand(true)
         .build();
 
@@ -116,7 +242,7 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
 
     let load: Rc<dyn Fn(u32)> = {
         let state = state.clone();
-        let list = list.clone();
+        let cards = cards.clone();
         let more = more.clone();
         let status = status.clone();
         let current_page = current_page.clone();
@@ -128,9 +254,10 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 return;
             }
             if page == 0 {
-                while let Some(child) = list.first_child() {
-                    list.remove(&child);
+                while let Some(child) = cards.first_child() {
+                    cards.remove(&child);
                 }
+                status.set_text("Загрузка…");
             }
             more.set_sensitive(false);
             let client = state.client();
@@ -143,7 +270,7 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
-                let list = list.clone();
+                let cards = cards.clone();
                 let more = more.clone();
                 let status = status.clone();
                 let current_page = current_page.clone();
@@ -156,11 +283,16 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                             current_page.set(page);
                             total_pages.set(response.total_page_count);
                             for article in &response.content {
-                                list.append(&article_row(article, &on_open));
+                                cards.append(&article_card(article, &on_open));
                             }
-                            more.set_visible(i64::from(page) + 1 < i64::from(total_pages.get()));
+                            let has_more = i64::from(page) + 1 < i64::from(total_pages.get());
+                            more.set_visible(has_more);
                             more.set_sensitive(true);
-                            status.set_text("");
+                            if page == 0 && response.content.is_empty() {
+                                status.set_text("Записей пока нет");
+                            } else {
+                                status.set_text("");
+                            }
                         }
                         Ok(Err(message)) => {
                             status.set_text(&message);
@@ -179,9 +311,15 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let current_page = current_page.clone();
         move |_| load(current_page.get() + 1)
     });
+    let loaded_once = Rc::new(Cell::new(false));
     scroller.connect_map({
         let load = load.clone();
-        move |_| load(0)
+        let loaded_once = loaded_once.clone();
+        move |_| {
+            if !loaded_once.replace(true) {
+                load(0);
+            }
+        }
     });
 
     scroller.upcast()
@@ -190,20 +328,14 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
 /// Вкладка «Лента»: персональная и глобальная лента статей.
 pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     let stack = gtk::Stack::new();
-    let switcher = gtk::StackSwitcher::new();
-    switcher.set_stack(Some(&stack));
-    switcher.set_margin_top(8);
+    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    stack.set_transition_duration(140);
+    stack.add_named(&tab(state, Kind::My, on_open.clone()), Some("my"));
+    stack.add_named(&tab(state, Kind::Latest, on_open), Some("latest"));
+
+    let switcher = style::segmented_switcher(&stack, &[("my", "Моя лента"), ("latest", "Последнее")]);
+    switcher.set_margin_top(12);
     switcher.set_margin_bottom(8);
-    stack.add_titled(
-        &tab(state, Kind::My, on_open.clone()),
-        Some("my"),
-        "Моя лента",
-    );
-    stack.add_titled(
-        &tab(state, Kind::Latest, on_open),
-        Some("latest"),
-        "Последнее",
-    );
 
     let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
     container.append(&switcher);

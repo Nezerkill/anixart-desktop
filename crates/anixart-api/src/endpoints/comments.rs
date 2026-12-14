@@ -29,6 +29,21 @@ impl<'a> ReleaseCommentApi<'a> {
             .await
     }
 
+    pub async fn replies(
+        &self,
+        comment_id: i64,
+        page: u32,
+        sort: i32,
+    ) -> Result<PageableResponse<ReleaseComment>, ApiError> {
+        let sort = sort.to_string();
+        self.client
+            .get_optional_authed(
+                &format!("release/comment/replies/{comment_id}/{page}"),
+                &[("sort", &sort)],
+            )
+            .await
+    }
+
     pub async fn add(
         &self,
         release_id: i64,

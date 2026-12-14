@@ -14,3 +14,4 @@ pub mod release;
 pub mod search;
 pub mod settings;
 pub mod shell;
+pub mod style;

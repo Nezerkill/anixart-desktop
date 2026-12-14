@@ -30,9 +30,13 @@ pub use channel::{
 pub use collection::{
     Collection, CollectionCreateEditRequest, CollectionCreateEditResponse, CollectionResponse,
 };
-pub use comment::{CommentAddRequest, CommentAddResponse, ProfileCompact, ReleaseComment};
+pub use comment::{
+    CommentAddRequest, CommentAddResponse, ProfileCompact, ReleaseComment, COMMENT_VOTE_MINUS,
+    COMMENT_VOTE_NONE, COMMENT_VOTE_PLUS,
+};
 pub use domain::{
-    EntityRef, Episode, Profile, ProfileBrief, ProfileToken, Release, ReleaseStatus, Source, Type,
+    Badge, EntityRef, Episode, Profile, ProfileBrief, ProfilePreference, ProfileToken, Release,
+    ReleaseStatus, Source, Type, WatchDynamic,
 };
 pub use envelope::{PageableResponse, Response};
 pub use episode::{EpisodeResponse, EpisodeTargetResponse, SourcesResponse, TypesResponse};
