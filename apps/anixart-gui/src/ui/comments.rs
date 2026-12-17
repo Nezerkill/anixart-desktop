@@ -136,6 +136,12 @@ fn send_vote(
     score_label: &gtk::Label,
     context: &RowContext,
 ) {
+    if !context.state.is_authed() {
+        context
+            .status
+            .set_text("Войдите в аккаунт, чтобы оценивать комментарии");
+        return;
+    }
     if voting.replace(true) {
         return;
     }
@@ -697,6 +703,7 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
     let total_pages = Rc::new(Cell::new(0i32));
     let current_sort = Rc::new(Cell::new(SORT_VALUES[0]));
     let loading = Rc::new(Cell::new(false));
+    let load_gen = Rc::new(Cell::new(0u64));
     let loaded_once = Rc::new(Cell::new(false));
 
     let load: Rc<dyn Fn(u32)> = {
@@ -710,17 +717,24 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
         let total_pages = total_pages.clone();
         let current_sort = current_sort.clone();
         let loading = loading.clone();
+        let load_gen = load_gen.clone();
         let context = context.clone();
         Rc::new(move |page: u32| {
-            if loading.replace(true) {
+            if page > 0 && loading.get() {
                 return;
             }
-            if page == 0 {
+            let expected_gen = if page == 0 {
+                let next = load_gen.get().wrapping_add(1);
+                load_gen.set(next);
                 while let Some(child) = list.first_child() {
                     list.remove(&child);
                 }
                 empty_label.set_visible(false);
-            }
+                next
+            } else {
+                load_gen.get()
+            };
+            loading.set(true);
             more.set_sensitive(false);
             let sort = current_sort.get();
             let client = state.client();
@@ -744,9 +758,14 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                 let current_page = current_page.clone();
                 let total_pages = total_pages.clone();
                 let loading = loading.clone();
+                let load_gen = load_gen.clone();
                 let context = context.clone();
                 async move {
-                    match receiver.recv().await {
+                    let received = receiver.recv().await;
+                    if load_gen.get() != expected_gen {
+                        return;
+                    }
+                    match received {
                         Ok(Ok(response)) => {
                             current_page.set(page);
                             total_pages.set(response.total_page_count);
@@ -840,7 +859,12 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                     Ok(client) => ReleaseCommentApi::new(&client)
                         .add(release_id, &request)
                         .await
-                        .map_err(|error| error.to_string()),
+                        .map_err(|error| match error {
+                            anixart_api::ApiError::Api { code, .. } => {
+                                comment_add_error(code).to_owned()
+                            }
+                            other => other.to_string(),
+                        }),
                     Err(error) => Err(error.to_string()),
                 };
                 let _ = sender.send(result).await;

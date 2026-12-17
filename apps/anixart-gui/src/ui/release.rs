@@ -150,7 +150,6 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
                 let status = status.clone();
                 let is_favorite = is_favorite.clone();
                 async move {
-                    button.set_sensitive(true);
                     match receiver.recv().await {
                         Ok(Ok(new_state)) => {
                             is_favorite.set(new_state);
@@ -168,6 +167,7 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
                         }
                         Err(_) => {}
                     }
+                    button.set_sensitive(true);
                 }
             });
         }
@@ -218,7 +218,6 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
                 let list_status = list_status.clone();
                 let updating_list = updating_list.clone();
                 async move {
-                    dropdown.set_sensitive(true);
                     match receiver.recv().await {
                         Ok(Ok(())) => {
                             list_status.set(desired);
@@ -240,6 +239,7 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
                         }
                         Err(_) => {}
                     }
+                    dropdown.set_sensitive(true);
                 }
             });
         }

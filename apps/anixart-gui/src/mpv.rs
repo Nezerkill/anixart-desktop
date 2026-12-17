@@ -32,6 +32,7 @@ extern "C" {
     );
     fn mpv_render_context_update(ctx: *mut c_void) -> u64;
     fn mpv_render_context_render(ctx: *mut c_void, params: *mut MpvRenderParam) -> c_int;
+    fn mpv_render_context_free(ctx: *mut c_void);
 }
 
 #[repr(C)]
@@ -137,7 +138,7 @@ pub struct PlayOptions {
 struct MpvPlayer {
     mpv: *mut c_void,
     render: *mut c_void,
-    _update: Box<UpdateContext>,
+    update: Option<Box<UpdateContext>>,
 }
 
 impl MpvPlayer {
@@ -184,9 +185,13 @@ impl MpvPlayer {
                 let _ = self.set_property("http-header-fields", "");
             }
         }
-        match options.start_seconds.filter(|seconds| *seconds > 1.0) {
+        match options.start_seconds {
             Some(seconds) => {
-                let _ = self.set_property("start", &format!("{seconds:.2}"));
+                if seconds > 1.0 {
+                    let _ = self.set_property("start", &format!("{seconds:.2}"));
+                } else {
+                    let _ = self.set_property("start", "none");
+                }
             }
             None => {
                 let _ = self.set_property("start", "none");
@@ -231,13 +236,38 @@ impl MpvPlayer {
             Ok(())
         }
     }
+    /// Освобождает render context и ядро mpv при валидном текущем GL-контексте (`unrealize`).
+    fn shutdown(&mut self) {
+        if !self.render.is_null() {
+            unsafe {
+                mpv_render_context_set_update_callback(self.render, None, ptr::null_mut());
+                mpv_render_context_free(self.render);
+            }
+            self.render = ptr::null_mut();
+        }
+        if !self.mpv.is_null() {
+            unsafe {
+                mpv_terminate_destroy(self.mpv);
+            }
+            self.mpv = ptr::null_mut();
+        }
+        self.update = None;
+    }
 }
 
-// Намеренно не освобождаем ресурсы в Drop: GL-контекст к моменту выхода может быть
-// уже уничтожен, а mpv_render_context_free требует текущего контекста. Плеер один
-// на процесс, поэтому утечка ограничена и безопасна.
 impl Drop for MpvPlayer {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        if !self.render.is_null() {
+            unsafe {
+                mpv_render_context_set_update_callback(self.render, None, ptr::null_mut());
+            }
+            // Если Drop вызван без unrealize (нет активного GL-контекста), намеренно
+            // не освобождаем Box<UpdateContext>, чтобы исключить UAF из потока libmpv.
+            if let Some(boxed) = self.update.take() {
+                let _ = Box::into_raw(boxed);
+            }
+        }
+    }
 }
 
 /// Видеоповерхность с GLArea и управлением.
@@ -306,6 +336,9 @@ impl MpvSurface {
             let status = status.clone();
             let area = area.clone();
             move |_| {
+                if player.borrow().is_some() {
+                    return;
+                }
                 area.make_current();
                 if let Some(error) = area.error() {
                     status.set_text(&format!("GL-контекст недоступен: {error}"));
@@ -350,6 +383,16 @@ impl MpvSurface {
                         status.set_text(&message);
                         status.set_visible(true);
                     }
+                }
+            }
+        });
+
+        area.connect_unrealize({
+            let player = player.clone();
+            move |area| {
+                area.make_current();
+                if let Some(mut p) = player.borrow_mut().take() {
+                    p.shutdown();
                 }
             }
         });
@@ -688,8 +731,8 @@ unsafe fn create_player(
     for (name, value) in [
         ("vo", "libmpv"),
         ("video-timing-offset", "0"),
-        // Заполнять кадр целиком (обрезая поля), чтобы не было чёрных полос.
-        ("panscan", "1.0"),
+        // Сохраняем исходные пропорции видео без обрезки кадра и субтитров.
+        ("panscan", "0.0"),
         ("idle", "yes"),
         ("keep-open", "yes"),
         // auto-copy использует аппаратный декодер VA-API без гонок EGLImage-поверхностей в GtkGLArea.
@@ -750,7 +793,7 @@ unsafe fn create_player(
     let created = MpvPlayer {
         mpv,
         render,
-        _update: update,
+        update: Some(update),
     };
     mpv_render_context_set_update_callback(
         render,

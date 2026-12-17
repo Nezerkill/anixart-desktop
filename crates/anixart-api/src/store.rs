@@ -9,7 +9,9 @@ use crate::error::ApiError;
 #[must_use]
 pub fn default_token_path() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("ANIXART_TOKEN_PATH") {
-        return Some(path.into());
+        if !path.is_empty() {
+            return Some(path.into());
+        }
     }
     if let Ok(config) = std::env::var("XDG_CONFIG_HOME") {
         if !config.is_empty() {

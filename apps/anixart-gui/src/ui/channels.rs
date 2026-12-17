@@ -305,9 +305,15 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let current_page = current_page.clone();
         move |_| load(current_page.get() + 1)
     });
+    let loaded_once = Rc::new(Cell::new(false));
     scroller.connect_map({
         let load = load.clone();
-        move |_| load(0)
+        let loaded_once = loaded_once.clone();
+        move |_| {
+            if !loaded_once.replace(true) {
+                load(0);
+            }
+        }
     });
 
     scroller.upcast()
@@ -402,6 +408,14 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
                                     }
                                 ));
                                 avatar.set_text(Some(&channel.title));
+                                if !channel.avatar.is_empty() {
+                                    let weak = avatar.downgrade();
+                                    images::load_texture(&channel.avatar, 128, 128, move |tex| {
+                                        if let Some(av) = weak.upgrade() {
+                                            av.set_custom_image(Some(&tex));
+                                        }
+                                    });
+                                }
                                 *current.borrow_mut() = Some(channel);
                                 status.set_text("");
                             }
@@ -421,8 +435,10 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
         let current = current.clone();
         let load = load.clone();
         move |_| {
-            let channel = current.borrow().clone();
-            let dialog = editor(&state, channel, load.clone());
+            let Some(channel) = current.borrow().clone() else {
+                return;
+            };
+            let dialog = editor(&state, Some(channel), load.clone());
             dialog.present(Some(&page));
         }
     });
@@ -580,6 +596,8 @@ pub fn editor(state: &AppState, channel: Option<Channel>, on_saved: Rc<dyn Fn()>
     if let Some(item) = &channel {
         title.set_text(&item.title);
         description.set_text(&item.description);
+        commenting.set_active(item.is_commenting_enabled);
+        suggestion.set_active(item.is_article_suggestion_enabled);
     }
 
     let commenting_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);

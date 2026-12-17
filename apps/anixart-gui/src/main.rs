@@ -30,6 +30,11 @@ fn main() -> glib::ExitCode {
 }
 
 fn build_ui(app: &adw::Application) {
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
+
     let saved_theme = config::load_theme()
         .as_deref()
         .map(theme::AppTheme::from_key)

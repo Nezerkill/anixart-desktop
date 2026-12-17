@@ -2,14 +2,16 @@ use std::path::PathBuf;
 
 /// `~/.config/anixart/config.json` (или `$XDG_CONFIG_HOME`).
 fn config_path() -> Option<PathBuf> {
-    let dir = if let Ok(config) = std::env::var("XDG_CONFIG_HOME") {
-        if config.is_empty() {
-            return None;
-        }
-        PathBuf::from(config)
-    } else {
-        PathBuf::from(std::env::var("HOME").ok()?).join(".config")
-    };
+    let dir = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })?;
     Some(dir.join("anixart").join("config.json"))
 }
 

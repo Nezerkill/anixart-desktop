@@ -20,16 +20,20 @@ fn article_title(article: &Article) -> String {
     "Статья".to_owned()
 }
 
-fn append_paragraph(container: &gtk::Box, text: &str) {
-    let cleaned = style::clean_html(text);
-    if cleaned.is_empty() {
+fn append_plain_paragraph(container: &gtk::Box, text: &str) {
+    if text.is_empty() {
         return;
     }
-    let label = gtk::Label::new(Some(&cleaned));
+    let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_selectable(true);
     container.append(&label);
+}
+
+fn append_paragraph(container: &gtk::Box, text: &str) {
+    let cleaned = style::clean_html(text);
+    append_plain_paragraph(container, &cleaned);
 }
 
 fn render_payload(container: &gtk::Box, article: &Article) {
@@ -89,7 +93,7 @@ fn render_payload(container: &gtk::Box, article: &Article) {
                     } else {
                         "• ".to_owned()
                     };
-                    append_paragraph(container, &format!("{prefix}{cleaned}"));
+                    append_plain_paragraph(container, &format!("{prefix}{cleaned}"));
                 }
             }
             ArticleData::Media(data) => {

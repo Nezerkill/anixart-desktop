@@ -128,6 +128,9 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
         let store = store.clone();
         let on_success = on_success.clone();
         let error = error.clone();
+        let password = password.clone();
+        let google_box = google_box.clone();
+        let restore_box = restore_box.clone();
         move |token, profile| match store.save(&token) {
             Ok(()) => {
                 state.set_token(Some(token));
@@ -136,9 +139,28 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                     state.set_profile_id(Some(id));
                 }
                 state.set_profile(profile);
+                password.set_text("");
+                error.set_text("");
+                google_box.set_visible(false);
+                restore_box.set_visible(false);
                 on_success();
             }
             Err(save_error) => error.set_text(&save_error.to_string()),
+        }
+    });
+
+    login.connect_activate({
+        let password = password.clone();
+        move |_| {
+            password.grab_focus();
+        }
+    });
+    password.connect_activate({
+        let submit = submit.clone();
+        move |_| {
+            if submit.is_sensitive() {
+                submit.emit_clicked();
+            }
         }
     });
 

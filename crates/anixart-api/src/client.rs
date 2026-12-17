@@ -87,7 +87,10 @@ impl ApiClient {
             .await
             .map_err(|error| ApiError::Http(error.without_url()))?;
         let status = response.status();
-        let body = response.text().await?;
+        let body = response
+            .text()
+            .await
+            .map_err(|error| ApiError::Http(error.without_url()))?;
         if !status.is_success() {
             return Err(ApiError::Status {
                 status: status.as_u16(),

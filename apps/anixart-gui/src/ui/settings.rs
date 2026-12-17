@@ -198,7 +198,6 @@ pub fn page(
                 let theme_row = theme_row.clone();
                 let syncing_theme = syncing_theme.clone();
                 async move {
-                    btn.set_sensitive(true);
                     match receiver.recv().await {
                         Ok(Ok(bundle)) => {
                             let target = if prefer_light {
@@ -226,6 +225,7 @@ pub fn page(
                         }
                         Err(_) => {}
                     }
+                    btn.set_sensitive(true);
                 }
             });
         }
@@ -309,28 +309,6 @@ pub fn page(
     });
     dev_group.add(&dev_overlay_row);
 
-    page.connect_map({
-        let state = state.clone();
-        let upscale_row = upscale_row.clone();
-        let syncing = syncing_upscale.clone();
-        let dev_overlay_row = dev_overlay_row.clone();
-        let syncing_dev = syncing_dev.clone();
-        move |_| {
-            let desired = state.upscale().as_index();
-            if upscale_row.selected() != desired {
-                syncing.set(true);
-                upscale_row.set_selected(desired);
-                syncing.set(false);
-            }
-            let desired_dev = state.dev_overlay();
-            if dev_overlay_row.is_active() != desired_dev {
-                syncing_dev.set(true);
-                dev_overlay_row.set_active(desired_dev);
-                syncing_dev.set(false);
-            }
-        }
-    });
-
     video.add(&upscale_row);
     video.add(&deband_row);
     page.add(&video);
@@ -372,18 +350,21 @@ pub fn page(
     // ── Аккаунт ──────────────────────────────────────────────────────────────
     let account = adw::PreferencesGroup::builder().title("Аккаунт").build();
     let logout_row = adw::ActionRow::builder().title("Выйти").build();
-    logout_row.set_subtitle(
-        &state
-            .profile()
-            .map(|profile| profile.login)
-            .unwrap_or_else(|| {
-                if state.is_authed() {
-                    "Выполнен вход".to_owned()
-                } else {
-                    "Гость".to_owned()
-                }
-            }),
-    );
+    let sync_account_subtitle = |state: &AppState, row: &adw::ActionRow| {
+        row.set_subtitle(
+            &state
+                .profile()
+                .map(|profile| profile.login)
+                .unwrap_or_else(|| {
+                    if state.is_authed() {
+                        "Выполнен вход".to_owned()
+                    } else {
+                        "Гость".to_owned()
+                    }
+                }),
+        );
+    };
+    sync_account_subtitle(state, &logout_row);
     logout_row.set_activatable(true);
     logout_row.connect_activated({
         let state = state.clone();
@@ -400,6 +381,30 @@ pub fn page(
     });
     account.add(&logout_row);
     page.add(&account);
+
+    page.connect_map({
+        let state = state.clone();
+        let upscale_row = upscale_row.clone();
+        let syncing = syncing_upscale.clone();
+        let dev_overlay_row = dev_overlay_row.clone();
+        let syncing_dev = syncing_dev.clone();
+        let logout_row = logout_row.clone();
+        move |_| {
+            let desired = state.upscale().as_index();
+            if upscale_row.selected() != desired {
+                syncing.set(true);
+                upscale_row.set_selected(desired);
+                syncing.set(false);
+            }
+            let desired_dev = state.dev_overlay();
+            if dev_overlay_row.is_active() != desired_dev {
+                syncing_dev.set(true);
+                dev_overlay_row.set_active(desired_dev);
+                syncing_dev.set(false);
+            }
+            sync_account_subtitle(&state, &logout_row);
+        }
+    });
 
     page.upcast()
 }

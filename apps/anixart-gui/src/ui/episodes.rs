@@ -24,6 +24,10 @@ pub struct PlaySink {
     pub fail: Rc<dyn Fn(&str)>,
     /// Передать плееру список серий: (release_id, серии, выбранный индекс).
     pub playlist: Rc<dyn Fn(i64, Vec<Episode>, usize)>,
+    /// Закрыть плеер (например, если видео открыто во внешнем браузере).
+    pub close: Rc<dyn Fn()>,
+    /// Открыт ли сейчас плеер (чтобы отменить запоздалый async-резолв после закрытия).
+    pub is_open: Rc<dyn Fn() -> bool>,
 }
 
 /// Секция эпизодов для страницы релиза: компактная шапка (озвучка + источник) и сетка плиток серий.
@@ -283,8 +287,9 @@ fn load_episodes(
                     status.set_text("Эпизодов нет");
                     return;
                 }
-                let playlist = episodes.clone();
-                for (index, episode) in episodes.iter().enumerate() {
+                let playlist = Rc::new(episodes);
+                let play_gen = Rc::new(Cell::new(0u64));
+                for (index, episode) in playlist.iter().enumerate() {
                     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                     let icon = gtk::Image::from_icon_name(if episode.is_watched {
                         "object-select-symbolic"
@@ -332,14 +337,19 @@ fn load_episodes(
                         let status = status.clone();
                         let sink = sink.clone();
                         let playlist = playlist.clone();
+                        let play_gen = play_gen.clone();
                         move |_| {
-                            (sink.playlist)(release_id, playlist.clone(), index);
+                            let req_gen = play_gen.get().wrapping_add(1);
+                            play_gen.set(req_gen);
+                            (sink.playlist)(release_id, (*playlist).clone(), index);
                             play_episode(
                                 state.clone(),
                                 release_id,
                                 episode_owned.clone(),
                                 status.clone(),
                                 sink.clone(),
+                                play_gen.clone(),
+                                req_gen,
                             );
                         }
                     });
@@ -363,6 +373,8 @@ fn play_episode(
     episode: Episode,
     status: gtk::Label,
     sink: PlaySink,
+    play_gen: Rc<Cell<u64>>,
+    expected_gen: u64,
 ) {
     status.set_text("Получение видеоссылки…");
     (sink.open)(&episode.name);
@@ -379,6 +391,9 @@ fn play_episode(
     glib::spawn_future_local(async move {
         match receiver.recv().await {
             Ok(Ok(Resolved::Video { parsed, title })) => {
+                if play_gen.get() != expected_gen || !(sink.is_open)() {
+                    return;
+                }
                 status.set_text("");
                 if parsed.streams.is_empty() {
                     status.set_text("Нет видеоссылок");
@@ -392,21 +407,29 @@ fn play_episode(
                 }
             }
             Ok(Ok(Resolved::External { url })) => {
+                if play_gen.get() != expected_gen || !(sink.is_open)() {
+                    return;
+                }
                 if let Err(error) = std::process::Command::new("xdg-open").arg(&url).spawn() {
                     status.set_text(&format!("Не удалось открыть браузер: {error}"));
                     (sink.fail)(&format!("Не удалось открыть браузер: {error}"));
                 } else {
                     status.set_text("Встраиваемое видео открыто в браузере");
-                    (sink.fail)("Встраиваемое видео открыто в браузере");
+                    (sink.close)();
                 }
             }
             Ok(Err(message)) => {
+                if play_gen.get() != expected_gen || !(sink.is_open)() {
+                    return;
+                }
                 status.set_text(&message);
                 (sink.fail)(&message);
             }
             Err(_) => {
-                status.set_text("Разрешение ссылки отменено");
-                (sink.fail)("Разрешение ссылки отменено");
+                if play_gen.get() == expected_gen && (sink.is_open)() {
+                    status.set_text("Разрешение ссылки отменено");
+                    (sink.fail)("Разрешение ссылки отменено");
+                }
             }
         }
     });

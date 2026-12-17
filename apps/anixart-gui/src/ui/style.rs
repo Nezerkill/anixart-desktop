@@ -588,7 +588,11 @@ pub fn clean_html(input: &str) -> String {
     let mut no_tags = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '<' {
+        if ch == '<'
+            && chars
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!'))
+        {
             let mut tag = String::new();
             let mut closed = false;
             for next in chars.by_ref() {
@@ -596,8 +600,9 @@ pub fn clean_html(input: &str) -> String {
                     closed = true;
                     break;
                 }
-                if tag.len() < 48 {
-                    tag.push(next);
+                tag.push(next);
+                if tag.len() >= 256 {
+                    break;
                 }
             }
             if !closed {

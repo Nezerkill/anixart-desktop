@@ -374,14 +374,16 @@ pub fn palette_css(p: &ThemePalette) -> String {
 }
 
 fn matugen_bundle_path() -> Option<PathBuf> {
-    let dir = if let Ok(config) = std::env::var("XDG_CONFIG_HOME") {
-        if config.is_empty() {
-            return None;
-        }
-        PathBuf::from(config)
-    } else {
-        PathBuf::from(std::env::var("HOME").ok()?).join(".config")
-    };
+    let dir = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })?;
     Some(dir.join("anixart").join("matugen-theme.json"))
 }
 
@@ -401,7 +403,9 @@ pub fn save_matugen_bundle(bundle: &MatugenBundle) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("ошибка создания каталога: {e}"))?;
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let json = serde_json::to_string_pretty(&bundle.to_json()).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, json).map_err(|e| format!("не удалось записать тему: {e}"))?;
     if let Err(e) = std::fs::rename(&tmp, &path) {
@@ -630,7 +634,7 @@ pub fn parse_matugen_json(
         let sidebar_bg = if is_dark {
             get("surface_container_high").or_else(|| get("surface_container"))
         } else {
-            get("surface_container_high").or_else(|| get("surface_container"))
+            get("surface_container_low").or_else(|| get("surface_container"))
         }
         .unwrap_or(fallback.sidebar_bg);
         let card_bg = if is_dark {

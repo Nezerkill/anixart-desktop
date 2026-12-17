@@ -308,14 +308,16 @@ vec4 hook() {
 "#;
 
 fn shader_dir() -> Option<PathBuf> {
-    let base = if let Ok(cache) = std::env::var("XDG_CACHE_HOME") {
-        if cache.is_empty() {
-            return None;
-        }
-        PathBuf::from(cache)
-    } else {
-        PathBuf::from(std::env::var("HOME").ok()?).join(".cache")
-    };
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })?;
     Some(base.join("anixart").join("shaders"))
 }
 

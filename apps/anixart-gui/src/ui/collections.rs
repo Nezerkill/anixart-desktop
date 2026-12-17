@@ -256,9 +256,15 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let current_page = current_page.clone();
         move |_| load(current_page.get() + 1)
     });
+    let loaded_once = Rc::new(Cell::new(false));
     scroller.connect_map({
         let load = load.clone();
-        move |_| load(0)
+        let loaded_once = loaded_once.clone();
+        move |_| {
+            if !loaded_once.replace(true) {
+                load(0);
+            }
+        }
     });
 
     scroller.upcast()

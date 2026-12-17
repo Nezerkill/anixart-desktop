@@ -24,6 +24,18 @@ pub struct Channel {
     pub is_verified: bool,
     #[serde(rename = "is_blog", default, deserialize_with = "de_default")]
     pub is_blog: bool,
+    #[serde(
+        rename = "is_commenting_enabled",
+        default,
+        deserialize_with = "de_default"
+    )]
+    pub is_commenting_enabled: bool,
+    #[serde(
+        rename = "is_article_suggestion_enabled",
+        default,
+        deserialize_with = "de_default"
+    )]
+    pub is_article_suggestion_enabled: bool,
     #[serde(rename = "subscriber_count")]
     pub subscriber_count: Option<i64>,
 }

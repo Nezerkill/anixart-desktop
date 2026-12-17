@@ -13,10 +13,13 @@ use crate::ui::{
 };
 use crate::{images, runtime};
 
+type CallbackSlot = Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>>;
+
 struct ShellHandles {
     split: adw::NavigationSplitView,
     nav: adw::NavigationView,
     search_button: gtk::MenuButton,
+    refresh_profile: Rc<dyn Fn()>,
 }
 
 const SECTIONS: [(&str, &str, &str); 7] = [
@@ -40,21 +43,38 @@ pub fn build(
     let root = gtk::Stack::new();
     root.set_transition_type(gtk::StackTransitionType::Crossfade);
     root.set_transition_duration(160);
-    let window_overlay = gtk::Overlay::new();
-    window_overlay.set_child(Some(&root));
 
     let player = player_page::PlayerPage::new(&state);
-    window_overlay.add_overlay(&player.root);
 
+    // Негомогенный Stack между оболочкой и плеером: пока открыт плеер (особенно в PiP),
+    // фоновый интерфейс не участвует в расчёте min-size окна, и Hyprland может сжать окно до 480×270.
+    let window_stack = gtk::Stack::new();
+    window_stack.set_hhomogeneous(false);
+    window_stack.set_vhomogeneous(false);
+    window_stack.add_named(&root, Some("shell"));
+    window_stack.add_named(&player.root, Some("player"));
+    window_stack.set_visible_child_name("shell");
+
+    player.set_on_opened(Rc::new({
+        let window_stack = window_stack.clone();
+        move || window_stack.set_visible_child_name("player")
+    }));
+
+    let refresh_profile_slot: CallbackSlot = Rc::new(std::cell::RefCell::new(None));
     let on_logout: Rc<dyn Fn()> = Rc::new({
         let root = root.clone();
         let player = player.clone();
+        let refresh_profile_slot = refresh_profile_slot.clone();
         move || {
             player.close();
+            if let Some(refresh) = refresh_profile_slot.borrow().as_ref() {
+                refresh();
+            }
             root.set_visible_child_name("login");
         }
     });
-    let handles = build_shell(&state, &store, &player, on_logout);
+    let handles = build_shell(&state, &store, &player, &window_stack, on_logout);
+    *refresh_profile_slot.borrow_mut() = Some(handles.refresh_profile.clone());
     root.add_named(&handles.split, Some("app"));
 
     let login_page = login::page(
@@ -62,7 +82,11 @@ pub fn build(
         store,
         Rc::new({
             let root = root.clone();
-            move || root.set_visible_child_name("app")
+            let refresh_profile = handles.refresh_profile.clone();
+            move || {
+                refresh_profile();
+                root.set_visible_child_name("app");
+            }
         }),
     );
     root.add_named(&login_page, Some("login"));
@@ -79,7 +103,11 @@ pub fn build(
         .default_width(1240)
         .default_height(820)
         .build();
-    window.set_content(Some(&window_overlay));
+    window.set_content(Some(&window_stack));
+    window.connect_fullscreened_notify({
+        let player = player.clone();
+        move |win| player.sync_fullscreen_icon(win.is_fullscreen())
+    });
 
     // Адаптивное сворачивание сайдбара на узком окне (удобно в тайловых WM).
     let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
@@ -129,6 +157,7 @@ fn build_shell(
     state: &AppState,
     store: &FileTokenStore,
     player: &player_page::PlayerPage,
+    window_stack: &gtk::Stack,
     on_logout: Rc<dyn Fn()>,
 ) -> ShellHandles {
     let nav = adw::NavigationView::new();
@@ -157,6 +186,14 @@ fn build_shell(
         playlist: Rc::new({
             let player = player.clone();
             move |release_id, episodes, index| player.set_playlist(release_id, episodes, index)
+        }),
+        close: Rc::new({
+            let player = player.clone();
+            move || player.close()
+        }),
+        is_open: Rc::new({
+            let player = player.clone();
+            move || player.is_visible()
         }),
     };
 
@@ -327,12 +364,14 @@ fn build_shell(
         }
     });
 
-    // После закрытия плеера возвращаем фокус на открытую страницу контента,
-    // а не на сайдбар.
+    // После закрытия плеера возвращаемся к оболочке и фокусируем открытую страницу контента,
+    // а не сайдбар.
     player.set_on_closed(Rc::new({
+        let window_stack = window_stack.clone();
         let nav = nav.clone();
         let split = split.clone();
         move || {
+            window_stack.set_visible_child_name("shell");
             split.set_show_content(true);
             if let Some(page) = nav.visible_page() {
                 page.grab_focus();
@@ -394,8 +433,29 @@ fn build_shell(
         }
     });
 
-    if state.is_authed() {
-        if let Some(profile_id) = state.profile_id() {
+    let refresh_profile: Rc<dyn Fn()> = Rc::new({
+        let state = state.clone();
+        let mini_avatar = mini_avatar.clone();
+        let mini_name = mini_name.clone();
+        let mini_sub = mini_sub.clone();
+        move || {
+            if !state.is_authed() {
+                mini_name.set_text("Гость");
+                mini_avatar.set_text(Some("Гость"));
+                mini_avatar.set_custom_image(gtk::gdk::Paintable::NONE);
+                mini_sub.set_text("Вход не выполнен");
+                return;
+            }
+            mini_sub.set_text("Открыть профиль");
+            if let Some(prof) = state.profile() {
+                if !prof.login.is_empty() {
+                    mini_name.set_text(&prof.login);
+                    mini_avatar.set_text(Some(&prof.login));
+                }
+            }
+            let Some(profile_id) = state.profile_id() else {
+                return;
+            };
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
@@ -416,6 +476,9 @@ fn build_shell(
                 let mini_sub = mini_sub.clone();
                 async move {
                     if let Ok(Some(prof)) = receiver.recv().await {
+                        if !state.is_authed() {
+                            return;
+                        }
                         if !prof.login.is_empty() {
                             mini_name.set_text(&prof.login);
                             mini_avatar.set_text(Some(&prof.login));
@@ -436,7 +499,8 @@ fn build_shell(
                 }
             });
         }
-    }
+    });
+    refresh_profile();
 
     let sidebar_toolbar = adw::ToolbarView::new();
     sidebar_toolbar.add_top_bar(&sidebar_header);
@@ -544,5 +608,6 @@ fn build_shell(
         split,
         nav,
         search_button,
+        refresh_profile,
     }
 }

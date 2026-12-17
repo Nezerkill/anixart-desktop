@@ -10,6 +10,8 @@
   libadwaita,
   mpv,
   sqlite,
+  xdg-utils,
+  libnotify,
 }:
 
 rustPlatform.buildRustPackage {
@@ -58,6 +60,15 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     install -Dm644 apps/anixart-gui/assets/com.swiftsoft.anixartd.desktop.svg \
       $out/share/icons/hicolor/scalable/apps/com.swiftsoft.anixartd.desktop.svg
+  '';
+
+  preFixup = ''
+    gappsWrapperArgs+=(--suffix PATH : ${
+      lib.makeBinPath [
+        xdg-utils
+        libnotify
+      ]
+    })
   '';
 
   # Юнит-тесты с GTK/mpv требуют графического окружения и в песочнице не нужны.
