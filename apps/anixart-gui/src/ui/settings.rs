@@ -6,6 +6,7 @@ use adw::prelude::*;
 use anixart_api::store::{FileTokenStore, TokenStore};
 use libadwaita as adw;
 
+use crate::downloads::DownloadQuality;
 use crate::theme::{self, AppTheme, MATUGEN_SCHEMES};
 use crate::upscale::UpscaleMode;
 use crate::{config, runtime, state::AppState};
@@ -312,6 +313,80 @@ pub fn page(
     video.add(&upscale_row);
     video.add(&deband_row);
     page.add(&video);
+
+    // ── Загрузки ─────────────────────────────────────────────────────────────
+    let downloads_group = adw::PreferencesGroup::builder()
+        .title("Загрузки")
+        .description("Скачивание серий на диск (MP4 напрямую и HLS через ffmpeg без перекодирования)")
+        .build();
+
+    let dir_row = adw::ActionRow::builder()
+        .title("Папка для сохранения")
+        .subtitle(state.download_dir().to_string_lossy())
+        .build();
+
+    let open_dl_btn = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text("Открыть папку")
+        .valign(gtk::Align::Center)
+        .build();
+    open_dl_btn.add_css_class("flat");
+    open_dl_btn.connect_clicked({
+        let state = state.clone();
+        move |_| {
+            let dir = state.download_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        }
+    });
+
+    let choose_dir_btn = gtk::Button::with_label("Выбрать…");
+    choose_dir_btn.add_css_class("pill");
+    choose_dir_btn.set_valign(gtk::Align::Center);
+    choose_dir_btn.connect_clicked({
+        let state = state.clone();
+        let dir_row = dir_row.clone();
+        move |btn| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Выберите папку для скачивания серий")
+                .build();
+            let window = btn.root().and_downcast::<gtk::Window>();
+            let state = state.clone();
+            let dir_row = dir_row.clone();
+            dialog.select_folder(window.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        dir_row.set_subtitle(&path.to_string_lossy());
+                        config::save_download_dir(&path);
+                        state.set_download_dir(path);
+                    }
+                }
+            });
+        }
+    });
+    dir_row.add_suffix(&open_dl_btn);
+    dir_row.add_suffix(&choose_dir_btn);
+
+    let quality_labels: Vec<&str> = DownloadQuality::ALL.iter().map(|q| q.label()).collect();
+    let dl_quality_row = adw::ComboRow::builder()
+        .title("Качество по умолчанию")
+        .subtitle("Если выбранное качество недоступно, берётся ближайшее подходящее")
+        .model(&gtk::StringList::new(&quality_labels))
+        .build();
+    dl_quality_row.set_selected(state.download_quality().as_index());
+    dl_quality_row.connect_selected_notify({
+        let state = state.clone();
+        move |row| {
+            let q = DownloadQuality::from_index(row.selected());
+            state.set_download_quality(q);
+            config::save_download_quality(q.as_key());
+        }
+    });
+
+    downloads_group.add(&dir_row);
+    downloads_group.add(&dl_quality_row);
+    page.add(&downloads_group);
+
     page.add(&dev_group);
 
     // ── Сеть ─────────────────────────────────────────────────────────────────

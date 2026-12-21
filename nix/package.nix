@@ -12,6 +12,7 @@
   sqlite,
   xdg-utils,
   libnotify,
+  ffmpeg,
 }:
 
 rustPlatform.buildRustPackage {
@@ -67,6 +68,7 @@ rustPlatform.buildRustPackage {
       lib.makeBinPath [
         xdg-utils
         libnotify
+        ffmpeg
       ]
     })
   '';

@@ -3,6 +3,7 @@ pub mod bookmarks;
 pub mod channels;
 pub mod collections;
 pub mod comments;
+pub mod downloads;
 pub mod episodes;
 pub mod feed;
 pub mod home;

@@ -22,6 +22,7 @@
           gtk4
           libadwaita
           mpv
+          ffmpeg
           sqlite
         ];
       };

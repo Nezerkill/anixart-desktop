@@ -4,6 +4,7 @@ use libadwaita as adw;
 
 mod api;
 mod config;
+mod downloads;
 mod google_oauth;
 mod images;
 mod mpv;
@@ -57,6 +58,13 @@ fn build_ui(app: &adw::Application) {
     if let Some(dev_overlay) = config::load_dev_overlay() {
         state.set_dev_overlay(dev_overlay);
     }
+    if let Some(dir) = config::load_download_dir() {
+        state.set_download_dir(dir);
+    }
+    if let Some(quality) = config::load_download_quality() {
+        state.set_download_quality(downloads::DownloadQuality::from_key(&quality));
+    }
+    state.downloads().load_saved();
     let store = FileTokenStore::new(
         default_token_path().unwrap_or_else(|| std::path::PathBuf::from("anixart-token")),
     );

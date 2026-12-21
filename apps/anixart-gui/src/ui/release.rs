@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -245,7 +245,13 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
         }
     });
 
-    content.append(&super::episodes::section(state, id, sink));
+    let release_title = Rc::new(RefCell::new(format!("Релиз #{id}")));
+    content.append(&super::episodes::section(
+        state,
+        id,
+        release_title.clone(),
+        sink,
+    ));
     content.append(&super::comments::section(state, id));
 
     let page = super::style::detail_page("Релиз", &content);
@@ -264,6 +270,7 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
     });
     glib::spawn_future_local({
         let page = page.clone();
+        let release_title = release_title.clone();
         async move {
             match receiver.recv().await {
                 Ok(Ok(response)) => {
@@ -273,6 +280,7 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
                         } else {
                             release.title_ru.as_str()
                         };
+                        *release_title.borrow_mut() = title_text.to_owned();
                         title.set_text(title_text);
                         page.set_title(title_text);
                         if !release.title_original.is_empty()

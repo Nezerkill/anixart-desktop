@@ -144,3 +144,73 @@ pub fn save_profile_id(id: i64) {
     value["profile_id"] = serde_json::json!(id);
     write_config(&value);
 }
+
+/// Папка загрузок по умолчанию: `$XDG_VIDEOS_DIR/AnixArt` или `~/Videos/AnixArt`.
+pub fn default_download_dir() -> PathBuf {
+    if let Some(dir) = std::env::var("XDG_VIDEOS_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        return dir.join("AnixArt");
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(home) = &home {
+        // Пробуем прочитать XDG_VIDEOS_DIR из ~/.config/user-dirs.dirs.
+        let user_dirs = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("user-dirs.dirs");
+        if let Ok(content) = std::fs::read_to_string(user_dirs) {
+            for line in content.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("XDG_VIDEOS_DIR=") {
+                    let raw = rest.trim().trim_matches('"');
+                    if let Some(sub) = raw.strip_prefix("$HOME/") {
+                        return home.join(sub).join("AnixArt");
+                    } else if raw.starts_with('/') {
+                        return PathBuf::from(raw).join("AnixArt");
+                    }
+                }
+            }
+        }
+        return home.join("Videos").join("AnixArt");
+    }
+    PathBuf::from("AnixArt-Downloads")
+}
+
+/// Загружает сохранённую папку загрузок.
+pub fn load_download_dir() -> Option<PathBuf> {
+    read_config()
+        .get("download_dir")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// Сохраняет папку загрузок.
+pub fn save_download_dir(path: &std::path::Path) {
+    let mut value = read_config();
+    value["download_dir"] = serde_json::json!(path.to_string_lossy().as_ref());
+    write_config(&value);
+}
+
+/// Загружает предпочитаемое качество скачивания (`"best"`, `"1080p"`, `"720p"`, `"480p"`, `"360p"`).
+pub fn load_download_quality() -> Option<String> {
+    read_config()
+        .get("download_quality")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Сохраняет предпочитаемое качество скачивания.
+pub fn save_download_quality(quality: &str) {
+    let mut value = read_config();
+    value["download_quality"] = serde_json::json!(quality);
+    write_config(&value);
+}

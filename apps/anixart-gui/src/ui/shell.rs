@@ -8,8 +8,8 @@ use libadwaita as adw;
 use crate::state::AppState;
 use crate::ui::episodes::PlaySink;
 use crate::ui::{
-    article, bookmarks, channels, collections, feed, home, login, notifications, player_page,
-    profile, release, search, settings, style,
+    article, bookmarks, channels, collections, downloads, feed, home, login, notifications,
+    player_page, profile, release, search, settings, style,
 };
 use crate::{images, runtime};
 
@@ -291,8 +291,10 @@ fn build_shell(
     let content_header = adw::HeaderBar::new();
     content_header.set_title_widget(Some(&content_title));
     let (notif_button, notif_badge) = notifications::button(state, on_open.clone());
+    let downloads_button = downloads::button(state, sink.clone());
     let search_button = search::button(state, on_open.clone());
     content_header.pack_end(&notif_button);
+    content_header.pack_end(&downloads_button);
     content_header.pack_end(&search_button);
 
     let root_toolbar = adw::ToolbarView::new();

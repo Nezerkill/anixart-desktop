@@ -1,9 +1,12 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use anixart_api::models::Profile;
 use anixart_api::{ApiClient, ApiError};
 
+use crate::config;
+use crate::downloads::{DownloadManager, DownloadQuality};
 use crate::upscale::UpscaleMode;
 
 #[derive(Debug, Default)]
@@ -16,6 +19,9 @@ struct AppData {
     upscale: UpscaleMode,
     deband: bool,
     dev_overlay: bool,
+    download_dir: PathBuf,
+    download_quality: DownloadQuality,
+    downloads: DownloadManager,
 }
 
 /// Состояние GUI-приложения (один поток GTK, поэтому `Rc<RefCell>`).
@@ -32,6 +38,7 @@ impl AppState {
     pub fn new(base_url: impl Into<String>) -> Self {
         let data = AppData {
             base_url: base_url.into(),
+            download_dir: config::default_download_dir(),
             ..AppData::default()
         };
         Self(Rc::new(RefCell::new(data)))
@@ -95,6 +102,26 @@ impl AppState {
 
     pub fn set_dev_overlay(&self, enabled: bool) {
         self.0.borrow_mut().dev_overlay = enabled;
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        self.0.borrow().download_dir.clone()
+    }
+
+    pub fn set_download_dir(&self, path: PathBuf) {
+        self.0.borrow_mut().download_dir = path;
+    }
+
+    pub fn download_quality(&self) -> DownloadQuality {
+        self.0.borrow().download_quality
+    }
+
+    pub fn set_download_quality(&self, quality: DownloadQuality) {
+        self.0.borrow_mut().download_quality = quality;
+    }
+
+    pub fn downloads(&self) -> DownloadManager {
+        self.0.borrow().downloads.clone()
     }
 
     /// Клиент API с текущим базовым URL и токеном (переиспользует общий пул соединений).

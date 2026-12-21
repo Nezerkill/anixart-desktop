@@ -4,8 +4,10 @@ use std::rc::Rc;
 use adw::prelude::*;
 use anixart_api::endpoints::EpisodeApi;
 use anixart_api::models::{Episode, Source, Type};
+use anixart_parsers::{ParsedVideo, Stream};
 use libadwaita as adw;
 
+use crate::downloads::{DownloadRequest, DownloadStatus, EpisodeKey};
 use crate::{runtime, state::AppState};
 
 /// Данные эпизода для отметки просмотра: (release_id, source_id, position).
@@ -30,13 +32,82 @@ pub struct PlaySink {
     pub is_open: Rc<dyn Fn() -> bool>,
 }
 
-/// Секция эпизодов для страницы релиза: компактная шапка (озвучка + источник) и сетка плиток серий.
-pub fn section(state: &AppState, release_id: i64, sink: PlaySink) -> gtk::Widget {
+type DownloadButtons = Rc<RefCell<Vec<(EpisodeKey, gtk::Button)>>>;
+
+struct EpisodesCtx {
+    release_id: i64,
+    release_title: Rc<RefCell<String>>,
+    selected_type_name: Rc<RefCell<String>>,
+    selected_source_name: Rc<RefCell<String>>,
+    current_episodes: Rc<RefCell<Vec<Episode>>>,
+    dl_buttons: DownloadButtons,
+    download_all_btn: gtk::Button,
+}
+
+fn sync_dl_button(btn: &gtk::Button, status: Option<&DownloadStatus>) {
+    btn.remove_css_class("episode-dl-done");
+    match status {
+        Some(DownloadStatus::Completed { path, .. }) if path.is_file() => {
+            btn.set_icon_name("emblem-ok-symbolic");
+            btn.add_css_class("episode-dl-done");
+            btn.set_tooltip_text(Some(
+                "Серия скачана (клик откроет папку; запуск серии играет офлайн)",
+            ));
+            btn.set_sensitive(true);
+        }
+        Some(DownloadStatus::Queued) => {
+            btn.set_icon_name("content-loading-symbolic");
+            btn.set_tooltip_text(Some("В очереди на скачивание…"));
+            btn.set_sensitive(false);
+        }
+        Some(DownloadStatus::Resolving) => {
+            btn.set_icon_name("content-loading-symbolic");
+            btn.set_tooltip_text(Some("Получение видеоссылки…"));
+            btn.set_sensitive(false);
+        }
+        Some(DownloadStatus::Downloading { progress, .. }) => {
+            btn.set_icon_name("content-loading-symbolic");
+            let tip = match progress {
+                Some(p) => format!("Скачивание: {}%…", (p * 100.0).round() as i32),
+                None => "Скачивание…".to_owned(),
+            };
+            btn.set_tooltip_text(Some(&tip));
+            btn.set_sensitive(false);
+        }
+        Some(DownloadStatus::Failed { message }) => {
+            btn.set_icon_name("dialog-warning-symbolic");
+            btn.set_tooltip_text(Some(&format!(
+                "Ошибка: {message} — нажмите, чтобы повторить"
+            )));
+            btn.set_sensitive(true);
+        }
+        _ => {
+            btn.set_icon_name("folder-download-symbolic");
+            btn.set_tooltip_text(Some("Скачать серию"));
+            btn.set_sensitive(true);
+        }
+    }
+}
+
+/// Секция эпизодов для страницы релиза: компактная шапка (озвучка + источник + скачать все) и сетка плиток серий.
+pub fn section(
+    state: &AppState,
+    release_id: i64,
+    release_title: Rc<RefCell<String>>,
+    sink: PlaySink,
+) -> gtk::Widget {
     let type_dropdown = gtk::DropDown::from_strings(&["Загрузка…"]);
     type_dropdown.set_tooltip_text(Some("Озвучка / перевод"));
     let source_dropdown = gtk::DropDown::from_strings(&["Источник"]);
     source_dropdown.set_sensitive(false);
     source_dropdown.set_tooltip_text(Some("Видеохостинг"));
+
+    let download_all_btn = gtk::Button::builder()
+        .icon_name("folder-download-symbolic")
+        .tooltip_text("Скачать все серии текущей озвучки")
+        .sensitive(false)
+        .build();
+    download_all_btn.add_css_class("flat");
 
     let grid = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -61,6 +132,7 @@ pub fn section(state: &AppState, release_id: i64, sink: PlaySink) -> gtk::Widget
     header.append(&title);
     header.append(&type_dropdown);
     header.append(&source_dropdown);
+    header.append(&download_all_btn);
 
     let container = gtk::Box::new(gtk::Orientation::Vertical, 12);
     container.add_css_class("card");
@@ -75,6 +147,90 @@ pub fn section(state: &AppState, release_id: i64, sink: PlaySink) -> gtk::Widget
     let sources_gen = Rc::new(Cell::new(0u64));
     let episodes_gen = Rc::new(Cell::new(0u64));
 
+    let ctx = Rc::new(EpisodesCtx {
+        release_id,
+        release_title,
+        selected_type_name: Rc::new(RefCell::new(String::new())),
+        selected_source_name: Rc::new(RefCell::new(String::new())),
+        current_episodes: Rc::new(RefCell::new(Vec::new())),
+        dl_buttons: Rc::new(RefCell::new(Vec::new())),
+        download_all_btn: download_all_btn.clone(),
+    });
+
+    // Подписка на обновления менеджера загрузок для живых иконок на плитках.
+    let sub_token = state.downloads().subscribe(Rc::new({
+        let state = state.clone();
+        let dl_buttons = ctx.dl_buttons.clone();
+        move || {
+            let downloads = state.downloads();
+            for (key, btn) in dl_buttons.borrow().iter() {
+                let st = downloads.status_for(*key);
+                sync_dl_button(btn, st.as_ref());
+            }
+        }
+    }));
+    container.connect_destroy({
+        let downloads = state.downloads();
+        move |_| downloads.unsubscribe(sub_token)
+    });
+
+    download_all_btn.connect_clicked({
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let status = status.clone();
+        move |_| {
+            let Ok(client) = state.client() else {
+                status.set_text("Не удалось создать клиент API");
+                return;
+            };
+            let episodes = ctx.current_episodes.borrow().clone();
+            if episodes.is_empty() {
+                return;
+            }
+            let release_title = ctx.release_title.borrow().clone();
+            let voice_name = ctx.selected_type_name.borrow().clone();
+            let source_name = ctx.selected_source_name.borrow().clone();
+            let download_dir = state.download_dir();
+            let quality = state.download_quality();
+            let downloads = state.downloads();
+
+            let mut added = 0usize;
+            for episode in episodes {
+                let key = EpisodeKey {
+                    release_id: ctx.release_id,
+                    source_id: episode.source_id,
+                    position: episode.position,
+                };
+                let skip = match downloads.status_for(key) {
+                    Some(st) if st.is_active() => true,
+                    Some(DownloadStatus::Completed { path, .. }) if path.is_file() => true,
+                    _ => false,
+                };
+                if skip {
+                    continue;
+                }
+                downloads.enqueue(
+                    client.clone(),
+                    DownloadRequest {
+                        release_id: ctx.release_id,
+                        release_title: release_title.clone(),
+                        voice_name: voice_name.clone(),
+                        source_name: source_name.clone(),
+                        episode,
+                        quality,
+                        download_dir: download_dir.clone(),
+                    },
+                );
+                added += 1;
+            }
+            if added > 0 {
+                status.set_text(&format!("Добавлено в очередь загрузок: {added}"));
+            } else {
+                status.set_text("Все серии уже скачаны или находятся в очереди");
+            }
+        }
+    });
+
     type_dropdown.connect_selected_notify({
         let types = types.clone();
         let sources = sources.clone();
@@ -84,12 +240,17 @@ pub fn section(state: &AppState, release_id: i64, sink: PlaySink) -> gtk::Widget
         let source_dropdown = source_dropdown.clone();
         let grid = grid.clone();
         let status = status.clone();
+        let ctx = ctx.clone();
         move |dropdown| {
             let index = dropdown.selected() as usize;
             let Some(entry) = types.borrow().get(index).cloned() else {
                 return;
             };
             selected_type.set(entry.id);
+            *ctx.selected_type_name.borrow_mut() = entry.name.clone();
+            ctx.download_all_btn.set_sensitive(false);
+            ctx.current_episodes.borrow_mut().clear();
+            ctx.dl_buttons.borrow_mut().clear();
             let current_gen = sources_gen.get().wrapping_add(1);
             sources_gen.set(current_gen);
             load_sources(
@@ -113,15 +274,17 @@ pub fn section(state: &AppState, release_id: i64, sink: PlaySink) -> gtk::Widget
         let state = state.clone();
         let grid = grid.clone();
         let status = status.clone();
+        let ctx = ctx.clone();
         move |dropdown| {
             let Some(source) = sources.borrow().get(dropdown.selected() as usize).cloned() else {
                 return;
             };
+            *ctx.selected_source_name.borrow_mut() = source.name.clone();
             let current_gen = episodes_gen.get().wrapping_add(1);
             episodes_gen.set(current_gen);
             load_episodes(
                 &state,
-                release_id,
+                ctx.clone(),
                 selected_type.get(),
                 source.id,
                 grid.clone(),
@@ -250,7 +413,7 @@ fn load_sources(
 #[allow(clippy::too_many_arguments)]
 fn load_episodes(
     state: &AppState,
-    release_id: i64,
+    ctx: Rc<EpisodesCtx>,
     type_id: i64,
     source_id: i64,
     grid: gtk::FlowBox,
@@ -262,7 +425,11 @@ fn load_episodes(
     while let Some(child) = grid.first_child() {
         grid.remove(&child);
     }
+    ctx.dl_buttons.borrow_mut().clear();
+    ctx.current_episodes.borrow_mut().clear();
+    ctx.download_all_btn.set_sensitive(false);
     status.set_text("Загрузка эпизодов…");
+    let release_id = ctx.release_id;
     let client = state.client();
     let (sender, receiver) = async_channel::bounded(1);
     runtime::spawn(async move {
@@ -287,9 +454,20 @@ fn load_episodes(
                     status.set_text("Эпизодов нет");
                     return;
                 }
+                *ctx.current_episodes.borrow_mut() = episodes.clone();
+                ctx.download_all_btn.set_sensitive(true);
+
                 let playlist = Rc::new(episodes);
                 let play_gen = Rc::new(Cell::new(0u64));
+                let downloads = state.downloads();
+
                 for (index, episode) in playlist.iter().enumerate() {
+                    let key = EpisodeKey {
+                        release_id,
+                        source_id: episode.source_id,
+                        position: episode.position,
+                    };
+
                     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                     let icon = gtk::Image::from_icon_name(if episode.is_watched {
                         "object-select-symbolic"
@@ -320,28 +498,65 @@ fn load_episodes(
                         line.append(&filler);
                     }
 
-                    let button = gtk::Button::new();
-                    button.add_css_class("flat");
-                    button.add_css_class("episode-tile");
+                    let play_btn = gtk::Button::new();
+                    play_btn.add_css_class("flat");
+                    play_btn.add_css_class("episode-tile-main");
+                    play_btn.set_hexpand(true);
                     if episode.is_watched {
-                        button.add_css_class("episode-tile-watched");
-                        button.set_tooltip_text(Some("Просмотрено — нажмите, чтобы пересмотреть"));
+                        play_btn.set_tooltip_text(Some("Просмотрено — нажмите, чтобы пересмотреть"));
                     } else {
-                        button.set_tooltip_text(Some("Смотреть серию"));
+                        play_btn.set_tooltip_text(Some("Смотреть серию"));
                     }
-                    button.set_child(Some(&line));
+                    play_btn.set_child(Some(&line));
+
+                    let dl_btn = gtk::Button::builder()
+                        .icon_name("folder-download-symbolic")
+                        .valign(gtk::Align::Fill)
+                        .build();
+                    dl_btn.add_css_class("flat");
+                    dl_btn.add_css_class("episode-dl-btn");
+                    let cur_status = downloads.status_for(key);
+                    sync_dl_button(&dl_btn, cur_status.as_ref());
+                    ctx.dl_buttons.borrow_mut().push((key, dl_btn.clone()));
+
+                    let tile_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    tile_row.add_css_class("episode-tile-row");
+                    if episode.is_watched {
+                        tile_row.add_css_class("episode-tile-watched");
+                    }
+                    tile_row.append(&play_btn);
+                    tile_row.append(&dl_btn);
 
                     let episode_owned = episode.clone();
-                    button.connect_clicked({
+                    play_btn.connect_clicked({
                         let state = state.clone();
                         let status = status.clone();
                         let sink = sink.clone();
                         let playlist = playlist.clone();
                         let play_gen = play_gen.clone();
+                        let title_text = title_text.clone();
                         move |_| {
                             let req_gen = play_gen.get().wrapping_add(1);
                             play_gen.set(req_gen);
                             (sink.playlist)(release_id, (*playlist).clone(), index);
+                            if let Some(local_path) = state.downloads().local_path(key) {
+                                status.set_text("");
+                                (sink.open)(&title_text);
+                                let parsed = ParsedVideo {
+                                    streams: vec![Stream {
+                                        quality: "Локальный".to_owned(),
+                                        url: local_path.to_string_lossy().into_owned(),
+                                    }],
+                                    cookie: None,
+                                    referer: None,
+                                };
+                                (sink.play)(
+                                    parsed,
+                                    &title_text,
+                                    Some((release_id, episode_owned.source_id, episode_owned.position)),
+                                );
+                                return;
+                            }
                             play_episode(
                                 state.clone(),
                                 release_id,
@@ -353,7 +568,40 @@ fn load_episodes(
                             );
                         }
                     });
-                    grid.insert(&button, -1);
+
+                    dl_btn.connect_clicked({
+                        let state = state.clone();
+                        let ctx = ctx.clone();
+                        let episode = episode.clone();
+                        let status = status.clone();
+                        move |_| {
+                            if let Some(local_path) = state.downloads().local_path(key) {
+                                let dir = local_path.parent().unwrap_or(&local_path);
+                                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                                return;
+                            }
+                            match state.client() {
+                                Ok(client) => {
+                                    state.downloads().enqueue(
+                                        client,
+                                        DownloadRequest {
+                                            release_id: ctx.release_id,
+                                            release_title: ctx.release_title.borrow().clone(),
+                                            voice_name: ctx.selected_type_name.borrow().clone(),
+                                            source_name: ctx.selected_source_name.borrow().clone(),
+                                            episode: episode.clone(),
+                                            quality: state.download_quality(),
+                                            download_dir: state.download_dir(),
+                                        },
+                                    );
+                                    status.set_text("");
+                                }
+                                Err(err) => status.set_text(&err.to_string()),
+                            }
+                        }
+                    });
+
+                    grid.insert(&tile_row, -1);
                 }
                 status.set_text("");
             }

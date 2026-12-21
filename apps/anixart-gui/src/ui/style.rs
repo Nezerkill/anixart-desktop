@@ -329,6 +329,41 @@ const APP_CSS: &str = "
     opacity: 0.62;
 }
 
+.episode-tile-row {
+    border-radius: 10px;
+    background-color: alpha(currentColor, 0.06);
+    border: 1px solid alpha(currentColor, 0.08);
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.episode-tile-row:hover {
+    background-color: alpha(@accent_bg_color, 0.14);
+    border-color: alpha(@accent_bg_color, 0.40);
+}
+
+.episode-tile-main {
+    border-radius: 9px 0 0 9px;
+    padding: 8px 6px 8px 12px;
+    background-color: transparent;
+    border: none;
+}
+
+.episode-dl-btn {
+    border-radius: 0 9px 9px 0;
+    padding: 6px 8px;
+    min-width: 32px;
+    background-color: transparent;
+    border-left: 1px solid alpha(currentColor, 0.07);
+}
+
+.episode-dl-done {
+    color: #57c27a;
+}
+
+.download-done-label {
+    color: #57c27a;
+}
+
 .grid-card {
     padding: 14px;
     border-radius: 14px;

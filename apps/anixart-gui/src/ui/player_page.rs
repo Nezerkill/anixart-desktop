@@ -766,14 +766,42 @@ impl PlayerPage {
                 let rid = release_id.get();
                 let current_gen = episode_gen.get().wrapping_add(1);
                 episode_gen.set(current_gen);
-                status.set_text("Загрузка серии…");
+                let local_file = state.downloads().local_path(crate::downloads::EpisodeKey {
+                    release_id: rid,
+                    source_id: episode.source_id,
+                    position: episode.position,
+                });
+                status.set_text(if local_file.is_some() {
+                    "Открытие локальной серии…"
+                } else {
+                    "Загрузка серии…"
+                });
                 let client = state.client();
                 let episode_for_resolve = episode.clone();
                 let (sender, receiver) = async_channel::bounded(1);
                 runtime::spawn(async move {
-                    let result = match client {
-                        Ok(client) => resolve(&client, rid, &episode_for_resolve).await,
-                        Err(error) => Err(error.to_string()),
+                    let result = if let Some(path) = local_file {
+                        let text = if episode_for_resolve.name.trim().is_empty() {
+                            format!("Эпизод {}", episode_for_resolve.position)
+                        } else {
+                            episode_for_resolve.name.clone()
+                        };
+                        Ok(Resolved::Video {
+                            parsed: Box::new(ParsedVideo {
+                                streams: vec![Stream {
+                                    quality: "Локальный".to_owned(),
+                                    url: path.to_string_lossy().into_owned(),
+                                }],
+                                cookie: None,
+                                referer: None,
+                            }),
+                            title: text,
+                        })
+                    } else {
+                        match client {
+                            Ok(client) => resolve(&client, rid, &episode_for_resolve).await,
+                            Err(error) => Err(error.to_string()),
+                        }
                     };
                     let _ = sender.send((episode, result)).await;
                 });
