@@ -10,6 +10,5 @@
     </linearGradient>
   </defs>
   <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)" stroke="#383e63" stroke-width="2"/>
-  <path d="M64 26 L98 98 H82 L75 82 H53 L46 98 H30 Z M64 49 L57.5 68 H70.5 Z" fill="url(#accent)"/>
-  <polygon points="61,56 71,62 61,68" fill="#ffffff"/>
+  <path d="M64 24 L99 98 H83 L76 85 H52 L45 98 H29 Z M64 45 L53.5 72 H74.5 Z" fill="url(#accent)" fill-rule="evenodd"/>
 </svg>
