@@ -264,16 +264,19 @@ pub fn page(
     page.add(&appearance);
 
     // ── Видео и апскейлинг ───────────────────────────────────────────────────
+    let video_desc = if crate::upscale::has_anime4k() {
+        "Нейросетевые шейдеры Anime4K v4 CNN + AMD FSR/CAS для libmpv в реальном времени (клавиша U — сравнение До/После)"
+    } else {
+        "GLSL-пайплайн реального времени для libmpv (Anime4K v4 не найден — используется встроенный AMD FSR + CAS)"
+    };
     let video = adw::PreferencesGroup::builder()
         .title("Видео и апскейлинг (AMD / GPU)")
-        .description(
-            "GLSL-пайплайн реального времени для libmpv: восстановление контуров аниме + AMD FSR + CAS",
-        )
+        .description(video_desc)
         .build();
     let upscale_labels: Vec<&str> = UpscaleMode::ALL.iter().map(|m| m.label()).collect();
     let upscale_row = adw::ComboRow::builder()
         .title("Апскейлинг аниме")
-        .subtitle("Работает на лету без перезапуска серии; на 1080p-экране 2K/4K даёт суперсэмплинг")
+        .subtitle("Работает на лету с дисковым кешем шейдеров; Mode A+A (Качество) даёт лучший баланс линий и деталей")
         .model(&gtk::StringList::new(&upscale_labels))
         .build();
     let syncing_upscale = Rc::new(Cell::new(false));

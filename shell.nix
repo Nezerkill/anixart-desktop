@@ -14,4 +14,5 @@ pkgs.mkShell {
     mpv
     ffmpeg-headless
   ];
+  ANIXART_ANIME4K_DIR = "${pkgs.anime4k}";
 }

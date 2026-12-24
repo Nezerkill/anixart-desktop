@@ -466,6 +466,7 @@ pub struct PlayerPage {
     quality: gtk::DropDown,
     updating_upscale: Rc<Cell<bool>>,
     upscale_dropdown: gtk::DropDown,
+    last_active_upscale: Rc<Cell<UpscaleMode>>,
     episodes: Rc<RefCell<Vec<Episode>>>,
     release_id: Rc<Cell<i64>>,
     updating_episodes: Rc<Cell<bool>>,
@@ -509,6 +510,12 @@ impl PlayerPage {
         let http_headers: Rc<RefCell<HttpHeaders>> = Rc::new(RefCell::new((None, None)));
         let updating_quality = Rc::new(Cell::new(false));
         let updating_upscale = Rc::new(Cell::new(false));
+        let initial_upscale = state.upscale();
+        let last_active_upscale = Rc::new(Cell::new(if initial_upscale == UpscaleMode::Off {
+            UpscaleMode::Anime4kHq
+        } else {
+            initial_upscale
+        }));
         let episodes: Rc<RefCell<Vec<Episode>>> = Rc::new(RefCell::new(Vec::new()));
         let release_id = Rc::new(Cell::new(0i64));
         let updating_episodes = Rc::new(Cell::new(false));
@@ -682,13 +689,13 @@ impl PlayerPage {
         status.set_visible(false);
         status.add_css_class("player-status-info");
 
-        // Апскейлинг аниме на GPU AMD в реальном времени (Выкл / 1080p / 2K / 4K).
+        // Апскейлинг аниме на GPU AMD в реальном времени (Anime4K v4 CNN + AMD FSR/CAS).
         let upscale_labels: Vec<&str> = UpscaleMode::ALL
             .iter()
             .map(|m| m.player_label())
             .collect();
         let upscale_dropdown = gtk::DropDown::from_strings(&upscale_labels);
-        upscale_dropdown.set_tooltip_text(Some("Апскейлинг аниме (AMD FSR + CAS)"));
+        upscale_dropdown.set_tooltip_text(Some("Апскейлинг аниме (U — сравнить До/После)"));
         upscale_dropdown.set_selected(state.upscale().as_index());
         upscale_dropdown.connect_selected_notify({
             let state = state.clone();
@@ -696,22 +703,31 @@ impl PlayerPage {
             let status = status.clone();
             let has_error = has_error.clone();
             let updating = updating_upscale.clone();
+            let last_active_upscale = last_active_upscale.clone();
             move |dropdown| {
                 if updating.get() {
                     return;
                 }
                 let mode = UpscaleMode::from_index(dropdown.selected());
+                if mode != UpscaleMode::Off {
+                    last_active_upscale.set(mode);
+                }
                 state.set_upscale(mode);
                 config::save_upscale(mode.as_key());
                 match surface.set_upscale(mode) {
-                    Ok(()) => {
+                    Ok(resolved) => {
                         if mode == UpscaleMode::Off {
                             set_status_msg(&status, &has_error, "", false);
                         } else {
                             set_status_msg(
                                 &status,
                                 &has_error,
-                                &format!("Апскейлинг AMD: {} (FSR + CAS)", mode.label()),
+                                &format!(
+                                    "Апскейл: {} ({}, {} GLSL)",
+                                    mode.label(),
+                                    resolved.backend,
+                                    resolved.paths.len()
+                                ),
                                 false,
                             );
                         }
@@ -1531,6 +1547,7 @@ impl PlayerPage {
             quality,
             updating_upscale,
             upscale_dropdown,
+            last_active_upscale,
             episodes,
             release_id,
             updating_episodes,
@@ -1600,11 +1617,19 @@ impl PlayerPage {
 
     /// Обновляет режим апскейлинга (например, из вкладки «Настройки») в реальном времени.
     pub fn set_upscale(&self, mode: UpscaleMode) {
+        if mode != UpscaleMode::Off {
+            self.last_active_upscale.set(mode);
+        }
         self.updating_upscale.set(true);
         self.upscale_dropdown.set_selected(mode.as_index());
         self.updating_upscale.set(false);
-        if let Err(error) = self.surface.set_upscale(mode) {
-            set_status_msg(&self.status, &self.has_error, &error, true);
+        match self.surface.set_upscale(mode) {
+            Ok(_) => {
+                if self.dev_overlay.get() {
+                    self.dev_hud.set_text(&self.surface.dev_stats_text());
+                }
+            }
+            Err(error) => set_status_msg(&self.status, &self.has_error, &error, true),
         }
     }
 
@@ -1765,6 +1790,45 @@ impl PlayerPage {
                     self.state.set_dev_overlay(next);
                     config::save_dev_overlay(next);
                     self.set_dev_overlay(next);
+                    true
+                }
+                Some('u' | 'U' | 'г' | 'Г') => {
+                    let current = self.state.upscale();
+                    let next = if current == UpscaleMode::Off {
+                        let remembered = self.last_active_upscale.get();
+                        if remembered == UpscaleMode::Off {
+                            UpscaleMode::Anime4kHq
+                        } else {
+                            remembered
+                        }
+                    } else {
+                        self.last_active_upscale.set(current);
+                        UpscaleMode::Off
+                    };
+                    self.state.set_upscale(next);
+                    config::save_upscale(next.as_key());
+                    self.updating_upscale.set(true);
+                    self.upscale_dropdown.set_selected(next.as_index());
+                    self.updating_upscale.set(false);
+                    match self.surface.set_upscale(next) {
+                        Ok(resolved) => {
+                            let msg = if next == UpscaleMode::Off {
+                                "До: апскейл выключен (U — вернуть)".to_owned()
+                            } else {
+                                format!(
+                                    "После: {} ({}) · U — сравнить",
+                                    next.label(),
+                                    resolved.backend
+                                )
+                            };
+                            set_status_msg(&self.status, &self.has_error, &msg, false);
+                            if self.dev_overlay.get() {
+                                self.dev_hud.set_text(&self.surface.dev_stats_text());
+                            }
+                        }
+                        Err(error) => set_status_msg(&self.status, &self.has_error, &error, true),
+                    }
+                    self.reveal_controls();
                     true
                 }
                 _ => false,

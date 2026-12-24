@@ -14,6 +14,7 @@
   libnotify,
   ffmpeg-headless,
   matugen,
+  anime4k,
 }:
 
 let
@@ -94,14 +95,17 @@ rustPlatform.buildRustPackage {
   '';
 
   preFixup = ''
-    gappsWrapperArgs+=(--suffix PATH : ${
-      lib.makeBinPath [
-        xdg-utils
-        libnotify
-        ffmpeg-headless
-        matugen
-      ]
-    })
+    gappsWrapperArgs+=(
+      --set-default ANIXART_ANIME4K_DIR ${anime4k}
+      --suffix PATH : ${
+        lib.makeBinPath [
+          xdg-utils
+          libnotify
+          ffmpeg-headless
+          matugen
+        ]
+      }
+    )
   '';
 
   meta = {

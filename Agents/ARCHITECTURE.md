@@ -23,7 +23,7 @@ apps/anixart-gui/     # GUI: GTK4 + libadwaita (вход, состояние, м
 - `api.rs` — асинхронные операции (`login`, `google_login`, восстановление пароля).
 - `google_oauth.rs` — OAuth 2.0 для Google на десктопе: асинхронный loopback-редирект 127.0.0.1 (`tokio::net::TcpListener`, таймаут и отмена), PKCE S256, обмен кода на `id_token`. Требует `ANIXART_GOOGLE_CLIENT_ID` (OAuth-клиент типа Desktop) и опционально `ANIXART_GOOGLE_CLIENT_SECRET`.
 - `theme.rs` — встроенные светлые/тёмные темы и генерация палитры через `matugen` поверх системного `gtk.css` (`STYLE_PROVIDER_PRIORITY_USER + 1`).
-- `upscale.rs` — GLSL-шейдеры апскейлинга аниме (Anime4K / FSR / CAS) в `~/.cache/anixart/shaders/`.
+- `upscale.rs` — нейросетевые пресеты **Anime4K v4 CNN** (`pkgs.anime4k` через `ANIXART_ANIME4K_DIR`: Mode A / A+A / B+B / C+A) + встроенный лёгкий **AMD FSR + CAS** (`~/.cache/anixart/shaders/`, дисковый кеш `mpv` в `~/.cache/anixart/mpv-shader-cache/`).
 - `downloads.rs` — менеджер скачивания серий (прямой MP4 и HLS через `ffmpeg -c copy`), индекс `~/.local/share/anixart/downloads.json`, отмена и очистка при завершении.
 - `telemetry.rs` — телеметрия AMD GPU (sysfs) и статистика libmpv для оверлея разработчика (`I`/`Ш`).
 - `ui/login.rs` — форма входа с сохранением токена.

@@ -294,25 +294,33 @@ impl MpvPlayer {
         self.command(&["loadfile", url])
     }
 
-    fn apply_upscale(&self, mode: UpscaleMode, deband: bool) -> Result<(), String> {
-        let shaders = upscale::glsl_shaders_value(mode)?;
+    fn apply_upscale(
+        &self,
+        mode: UpscaleMode,
+        deband: bool,
+    ) -> Result<upscale::ResolvedUpscale, String> {
+        let resolved = upscale::resolve_upscale(mode)?;
         if mode == UpscaleMode::Off {
             let _ = self.set_property("glsl-shaders", "");
             let _ = self.set_property("scale", "bilinear");
+            let _ = self.set_property("scale-antiring", "0.0");
             let _ = self.set_property("cscale", "bilinear");
+            let _ = self.set_property("cscale-antiring", "0.0");
             let _ = self.set_property("dscale", "mitchell");
             let _ = self.set_property("correct-downscaling", "no");
             let _ = self.set_property("sigmoid-upscaling", "no");
         } else {
             let _ = self.set_property("scale", "ewa_lanczossharp");
+            let _ = self.set_property("scale-antiring", "0.7");
             let _ = self.set_property("cscale", "ewa_lanczos");
+            let _ = self.set_property("cscale-antiring", "0.7");
             let _ = self.set_property("dscale", "mitchell");
             let _ = self.set_property("correct-downscaling", "yes");
             let _ = self.set_property("sigmoid-upscaling", "yes");
-            self.set_property("glsl-shaders", &shaders)?;
+            self.set_property("glsl-shaders", &resolved.mpv_glsl_shaders())?;
         }
         let _ = self.set_property("deband", if deband { "yes" } else { "no" });
-        Ok(())
+        Ok(resolved)
     }
 
     fn command(&self, args: &[&str]) -> Result<(), String> {
@@ -379,6 +387,7 @@ pub struct MpvSurface {
     player: Rc<RefCell<Option<MpvPlayer>>>,
     pending: Rc<RefCell<Option<(String, PlayOptions)>>>,
     upscale: Rc<Cell<UpscaleMode>>,
+    upscale_backend: Rc<RefCell<(&'static str, usize)>>,
     deband: Rc<Cell<bool>>,
     fbo_size: Rc<Cell<(i32, i32)>>,
     status: gtk::Label,
@@ -423,6 +432,7 @@ impl MpvSurface {
         let player: Rc<RefCell<Option<MpvPlayer>>> = Rc::new(RefCell::new(None));
         let pending: Rc<RefCell<Option<(String, PlayOptions)>>> = Rc::new(RefCell::new(None));
         let upscale = Rc::new(Cell::new(initial_upscale));
+        let upscale_backend: Rc<RefCell<(&'static str, usize)>> = Rc::new(RefCell::new(("Выкл", 0)));
         let deband = Rc::new(Cell::new(initial_deband));
         let renders = Rc::new(Cell::new(0u64));
         let gl_ok = Rc::new(Cell::new(false));
@@ -433,6 +443,7 @@ impl MpvSurface {
             let player = player.clone();
             let pending = pending.clone();
             let upscale = upscale.clone();
+            let upscale_backend = upscale_backend.clone();
             let deband = deband.clone();
             let status = status.clone();
             let area = area.clone();
@@ -465,8 +476,14 @@ impl MpvSurface {
                 });
                 match unsafe { create_player(sender, updates_for_player.clone()) } {
                     Ok(created) => {
-                        if let Err(error) = created.apply_upscale(upscale.get(), deband.get()) {
-                            eprintln!("mpv upscale init: {error}");
+                        match created.apply_upscale(upscale.get(), deband.get()) {
+                            Ok(resolved) => {
+                                *upscale_backend.borrow_mut() =
+                                    (resolved.backend, resolved.paths.len());
+                            }
+                            Err(error) => {
+                                eprintln!("mpv upscale init: {error}");
+                            }
                         }
                         *player.borrow_mut() = Some(created);
                         status.set_text("");
@@ -563,6 +580,7 @@ impl MpvSurface {
             player,
             pending,
             upscale,
+            upscale_backend,
             deband,
             fbo_size,
             status,
@@ -573,13 +591,17 @@ impl MpvSurface {
     }
 
     /// Переключает режим апскейлинга аниме в реальном времени (без перезапуска видео).
-    pub fn set_upscale(&self, mode: UpscaleMode) -> Result<(), String> {
+    pub fn set_upscale(&self, mode: UpscaleMode) -> Result<upscale::ResolvedUpscale, String> {
         self.upscale.set(mode);
-        if let Some(player) = self.player.borrow().as_ref() {
-            player.apply_upscale(mode, self.deband.get())?;
+        let resolved = if let Some(player) = self.player.borrow().as_ref() {
+            let res = player.apply_upscale(mode, self.deband.get())?;
             self.area.queue_render();
-        }
-        Ok(())
+            res
+        } else {
+            upscale::resolve_upscale(mode)?
+        };
+        *self.upscale_backend.borrow_mut() = (resolved.backend, resolved.paths.len());
+        Ok(resolved)
     }
 
     /// Переключает удаление бандинга (`deband`) в реальном времени.
@@ -719,10 +741,15 @@ impl MpvSurface {
                 ""
             };
 
+            let (backend, shader_count) = *self.upscale_backend.borrow();
+            let upscale_desc = if upscale == UpscaleMode::Off {
+                upscale.label().to_owned()
+            } else {
+                format!("{} [{shader_count} GLSL · {backend}]", upscale.label())
+            };
             lines.push(format!("Video:   {src_w}×{src_h} → FBO {fbo_w}×{fbo_h} ({codec}, {hwdec}){paused}"));
             lines.push(format!(
-                "Upscale: {} · Deband: {deband} · GSK: {gsk}",
-                upscale.label()
+                "Upscale: {upscale_desc} · Deband: {deband} · GSK: {gsk}",
             ));
             lines.push(format!(
                 "FPS:     {vf_fps} · Drops: vo {drop_vo} / dec {drop_dec} · A/V: {avsync}"
@@ -849,6 +876,19 @@ unsafe fn create_player(
     }
     // 16-битный буфер (нативный FP16 на AMD RDNA) — предотвращает бандинг в многопроходных шейдерах.
     let _ = mpv_set_option_string(mpv, c"fbo-format".as_ptr(), c"rgba16f".as_ptr());
+    let _ = mpv_set_option_string(mpv, c"dither-depth".as_ptr(), c"auto".as_ptr());
+    // Оптимальные параметры deband для аниме-градиентов (включается свойством `deband`).
+    let _ = mpv_set_option_string(mpv, c"deband-iterations".as_ptr(), c"2".as_ptr());
+    let _ = mpv_set_option_string(mpv, c"deband-threshold".as_ptr(), c"35".as_ptr());
+    let _ = mpv_set_option_string(mpv, c"deband-range".as_ptr(), c"16".as_ptr());
+    let _ = mpv_set_option_string(mpv, c"deband-grain".as_ptr(), c"12".as_ptr());
+    // Дисковый кеш скомпилированных GLSL-шейдеров — ускоряет переключение пресетов Anime4K.
+    if let Some(cache_dir) = upscale::mpv_shader_cache_dir() {
+        if let Ok(c_path) = CString::new(cache_dir.to_string_lossy().as_ref()) {
+            let _ = mpv_set_option_string(mpv, c"gpu-shader-cache".as_ptr(), c"yes".as_ptr());
+            let _ = mpv_set_option_string(mpv, c"gpu-shader-cache-dir".as_ptr(), c_path.as_ptr());
+        }
+    }
     if std::env::var("ANIXART_DEMO_VIDEO").is_ok() {
         let _ = mpv_set_option_string(mpv, c"terminal".as_ptr(), c"yes".as_ptr());
         let _ = mpv_set_option_string(mpv, c"msg-level".as_ptr(), c"all=v".as_ptr());
