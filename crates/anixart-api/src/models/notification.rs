@@ -1,46 +1,80 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::de_default;
+
 /// Уведомление профиля. Полиморфно по полю `type`; специфичные поля лежат в `extra`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct NotificationItem {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
-    #[serde(rename = "is_new")]
+    #[serde(rename = "is_new", alias = "isNew", default, deserialize_with = "de_default")]
     pub is_new: bool,
-    #[serde(rename = "is_pushed")]
+    #[serde(rename = "is_pushed", alias = "isPushed", default, deserialize_with = "de_default")]
     pub is_pushed: bool,
+    #[serde(default, deserialize_with = "de_default")]
     pub timestamp: i64,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "de_default")]
     pub kind: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
 
+fn id_from_value(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::Object(object)) => object.get("id").and_then(Value::as_i64),
+        _ => None,
+    }
+}
+
 impl NotificationItem {
-    /// id релиза, к которому ведёт уведомление (если он есть в payload).
+    /// id релиза, к которому ведёт уведомление (включая вложенные `episode.release` и `comment.release`).
     #[must_use]
     pub fn release_id(&self) -> Option<i64> {
-        if let Some(id) = self.extra.get("release_id").and_then(Value::as_i64) {
+        if let Some(id) = self
+            .extra
+            .get("release_id")
+            .or_else(|| self.extra.get("releaseId"))
+            .and_then(Value::as_i64)
+        {
             return Some(id);
         }
-        match self.extra.get("release") {
-            Some(Value::Number(number)) => number.as_i64(),
-            Some(Value::Object(object)) => object.get("id").and_then(Value::as_i64),
-            _ => None,
+        if let Some(id) = id_from_value(self.extra.get("release")) {
+            return Some(id);
         }
+        if let Some(id) = self
+            .extra
+            .get("episode")
+            .and_then(|ep| id_from_value(ep.get("release")).or_else(|| ep.get("releaseId").and_then(Value::as_i64)))
+        {
+            return Some(id);
+        }
+        self.extra
+            .get("comment")
+            .and_then(|c| id_from_value(c.get("release")).or_else(|| c.get("release_id").and_then(Value::as_i64)))
     }
 
     /// id профиля, связанного с уведомлением.
     #[must_use]
     pub fn profile_id(&self) -> Option<i64> {
-        if let Some(id) = self.extra.get("profile_id").and_then(Value::as_i64) {
+        if let Some(id) = self
+            .extra
+            .get("profile_id")
+            .or_else(|| self.extra.get("profileId"))
+            .and_then(Value::as_i64)
+        {
             return Some(id);
         }
-        self.extra
-            .get("profile")
-            .and_then(|profile| profile.get("id"))
-            .and_then(Value::as_i64)
+        id_from_value(self.extra.get("profile"))
+            .or_else(|| id_from_value(self.extra.get("by_profile")))
+            .or_else(|| id_from_value(self.extra.get("byProfile")))
+            .or_else(|| {
+                self.extra
+                    .get("comment")
+                    .and_then(|c| id_from_value(c.get("profile")))
+            })
     }
 
     /// Человекочитаемая категория.

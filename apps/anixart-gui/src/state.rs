@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -9,7 +10,7 @@ use crate::config;
 use crate::downloads::{DownloadManager, DownloadQuality};
 use crate::upscale::UpscaleMode;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct AppData {
     base_url: String,
     token: Option<String>,
@@ -22,6 +23,22 @@ struct AppData {
     download_dir: PathBuf,
     download_quality: DownloadQuality,
     downloads: DownloadManager,
+    session_epoch: u64,
+}
+
+impl fmt::Debug for AppData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppData")
+            .field("base_url", &self.base_url)
+            .field("has_token", &self.token.is_some())
+            .field("profile_id", &self.profile_id)
+            .field("upscale", &self.upscale)
+            .field("deband", &self.deband)
+            .field("dev_overlay", &self.dev_overlay)
+            .field("download_dir", &self.download_dir)
+            .field("download_quality", &self.download_quality)
+            .finish()
+    }
 }
 
 /// Состояние GUI-приложения (один поток GTK, поэтому `Rc<RefCell>`).
@@ -56,8 +73,16 @@ impl AppState {
 
     pub fn set_token(&self, token: Option<String>) {
         let mut data = self.0.borrow_mut();
+        if data.token != token {
+            data.session_epoch = data.session_epoch.wrapping_add(1);
+        }
         data.token = token;
         data.client = None;
+    }
+
+    /// Монотонно растущий счётчик смены аккаунта/сессии для сброса кеша UI-вкладок.
+    pub fn session_epoch(&self) -> u64 {
+        self.0.borrow().session_epoch
     }
 
     pub fn profile_id(&self) -> Option<i64> {

@@ -20,6 +20,7 @@ struct ShellHandles {
     nav: adw::NavigationView,
     search_button: gtk::MenuButton,
     refresh_profile: Rc<dyn Fn()>,
+    on_session_reset: Rc<dyn Fn()>,
 }
 
 const SECTIONS: [(&str, &str, &str); 7] = [
@@ -60,21 +61,21 @@ pub fn build(
         move || window_stack.set_visible_child_name("player")
     }));
 
-    let refresh_profile_slot: CallbackSlot = Rc::new(std::cell::RefCell::new(None));
+    let session_reset_slot: CallbackSlot = Rc::new(std::cell::RefCell::new(None));
     let on_logout: Rc<dyn Fn()> = Rc::new({
         let root = root.clone();
         let player = player.clone();
-        let refresh_profile_slot = refresh_profile_slot.clone();
+        let session_reset_slot = session_reset_slot.clone();
         move || {
             player.close();
-            if let Some(refresh) = refresh_profile_slot.borrow().as_ref() {
-                refresh();
+            if let Some(reset) = session_reset_slot.borrow().as_ref() {
+                reset();
             }
             root.set_visible_child_name("login");
         }
     });
     let handles = build_shell(&state, &store, &player, &window_stack, on_logout);
-    *refresh_profile_slot.borrow_mut() = Some(handles.refresh_profile.clone());
+    *session_reset_slot.borrow_mut() = Some(handles.on_session_reset.clone());
     root.add_named(&handles.split, Some("app"));
 
     let login_page = login::page(
@@ -126,19 +127,29 @@ pub fn build(
         let nav = handles.nav.clone();
         let search_button = handles.search_button.clone();
         move |_, key, _, modifier| {
-            if player.handle_key(key) {
+            if player.handle_key(key, modifier) {
                 return glib::Propagation::Stop;
             }
             if root.visible_child_name().as_deref() != Some("app") {
                 return glib::Propagation::Proceed;
             }
             if modifier.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-                && matches!(key.to_unicode(), Some('f' | 'F' | 'k' | 'K' | 'а' | 'А' | 'л' | 'Л'))
+                && matches!(
+                    key.to_unicode(),
+                    Some('f' | 'F' | 'k' | 'K' | 'а' | 'А' | 'л' | 'Л')
+                )
             {
                 if !search_button.is_mapped() {
                     nav.pop_to_tag("root");
+                    let btn = search_button.clone();
+                    glib::idle_add_local_once(move || {
+                        if btn.is_mapped() {
+                            btn.popup();
+                        }
+                    });
+                } else {
+                    search_button.popup();
                 }
-                search_button.popup();
                 return glib::Propagation::Stop;
             }
             if modifier.contains(gtk::gdk::ModifierType::ALT_MASK) && key == gtk::gdk::Key::Left {
@@ -171,29 +182,38 @@ fn build_shell(
         open: Rc::new({
             let player = player.clone();
             move |title| {
-                player.show(title);
+                let token = player.show(title);
                 player.set_status("Получение видеоссылки…");
+                token
             }
         }),
         play: Rc::new({
             let player = player.clone();
             move |parsed, title, episode| player.play(parsed, title, episode)
         }),
+        play_local: Rc::new({
+            let player = player.clone();
+            move |path, title, episode| player.play_local(path, title, episode)
+        }),
         fail: Rc::new({
             let player = player.clone();
-            move |message| player.set_status(message)
+            move |message| player.set_error(message)
         }),
         playlist: Rc::new({
             let player = player.clone();
             move |release_id, episodes, index| player.set_playlist(release_id, episodes, index)
         }),
+        clear_playlist: Rc::new({
+            let player = player.clone();
+            move || player.clear_playlist()
+        }),
         close: Rc::new({
             let player = player.clone();
             move || player.close()
         }),
-        is_open: Rc::new({
+        is_token_current: Rc::new({
             let player = player.clone();
-            move || player.is_visible()
+            move |token| player.is_token_current(token)
         }),
     };
 
@@ -317,21 +337,14 @@ fn build_shell(
     let current_section = Rc::new(std::cell::Cell::new(0usize));
     list.select_row(list.row_at_index(0).as_ref());
 
-    // Реакция на смену раздела: сбрасываем стек `nav` только если реально перешли в другой раздел,
-    // чтобы возврат фокуса / выход из полноэкранного плеера не закрывал открытый релиз.
-    list.connect_row_selected({
+    let open_section: Rc<dyn Fn(usize)> = Rc::new({
         let stack = stack.clone();
         let nav = nav.clone();
         let content_title = content_title.clone();
         let root_page = root_page.clone();
         let split = split.clone();
         let current_section = current_section.clone();
-        move |_, row| {
-            let Some(row) = row else { return };
-            let idx = row.index().max(0) as usize;
-            if idx == current_section.get() {
-                return;
-            }
+        move |idx| {
             current_section.set(idx);
             nav.pop_to_tag("root");
             let (name, title, _) = SECTIONS.get(idx).copied().unwrap_or(SECTIONS[0]);
@@ -344,25 +357,27 @@ fn build_shell(
         }
     });
 
+    // Реакция на смену раздела: сбрасываем стек `nav` только если реально перешли в другой раздел,
+    // чтобы возврат фокуса / выход из полноэкранного плеера не закрывал открытый релиз.
+    list.connect_row_selected({
+        let current_section = current_section.clone();
+        let open_section = open_section.clone();
+        move |_, row| {
+            let Some(row) = row else { return };
+            let idx = row.index().max(0) as usize;
+            if idx == current_section.get() {
+                return;
+            }
+            open_section(idx);
+        }
+    });
+
     // Явный клик по уже активному разделу в сайдбаре возвращает на корень раздела.
     list.connect_row_activated({
-        let stack = stack.clone();
-        let nav = nav.clone();
-        let content_title = content_title.clone();
-        let root_page = root_page.clone();
-        let split = split.clone();
-        let current_section = current_section.clone();
+        let open_section = open_section.clone();
         move |_, row| {
             let idx = row.index().max(0) as usize;
-            current_section.set(idx);
-            nav.pop_to_tag("root");
-            let (name, title, _) = SECTIONS.get(idx).copied().unwrap_or(SECTIONS[0]);
-            stack.set_visible_child_name(name);
-            content_title.set_title(title);
-            root_page.set_title(title);
-            if split.is_collapsed() {
-                split.set_show_content(true);
-            }
+            open_section(idx);
         }
     });
 
@@ -428,10 +443,12 @@ fn build_shell(
     mini_profile_btn.set_child(Some(&mini_row));
     mini_profile_btn.connect_clicked({
         let list = list.clone();
+        let open_section = open_section.clone();
         move |_| {
             if let Some(row) = list.row_at_index(5) {
                 list.select_row(Some(&row));
             }
+            open_section(5);
         }
     });
 
@@ -458,6 +475,7 @@ fn build_shell(
             let Some(profile_id) = state.profile_id() else {
                 return;
             };
+            let expected_epoch = state.session_epoch();
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
@@ -478,7 +496,10 @@ fn build_shell(
                 let mini_sub = mini_sub.clone();
                 async move {
                     if let Ok(Some(prof)) = receiver.recv().await {
-                        if !state.is_authed() {
+                        if !state.is_authed()
+                            || state.profile_id() != Some(profile_id)
+                            || state.session_epoch() != expected_epoch
+                        {
                             return;
                         }
                         if !prof.login.is_empty() {
@@ -490,9 +511,12 @@ fn build_shell(
                         }
                         if let Some(url) = prof.avatar.as_deref().filter(|s| !s.is_empty()) {
                             let weak = mini_avatar.downgrade();
+                            let state_check = state.clone();
                             images::load_texture(url, 68, 68, move |tex| {
-                                if let Some(av) = weak.upgrade() {
-                                    av.set_custom_image(Some(&tex));
+                                if state_check.session_epoch() == expected_epoch {
+                                    if let Some(av) = weak.upgrade() {
+                                        av.set_custom_image(Some(&tex));
+                                    }
                                 }
                             });
                         }
@@ -555,6 +579,7 @@ fn build_shell(
                 notif_badge.set_visible(false);
                 return;
             }
+            let expected_epoch = state.session_epoch();
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
@@ -569,10 +594,14 @@ fn build_shell(
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let state = state.clone();
                 let last_count = last_count.clone();
                 let notif_badge = notif_badge.clone();
                 async move {
                     if let Ok(Ok(count)) = receiver.recv().await {
+                        if !state.is_authed() || state.session_epoch() != expected_epoch {
+                            return;
+                        }
                         if count > 0 {
                             notif_badge.set_text(&count.to_string());
                             notif_badge.set_visible(true);
@@ -582,8 +611,14 @@ fn build_shell(
                         let previous = last_count.get();
                         if previous >= 0 && count > previous {
                             let _ = std::process::Command::new("notify-send")
-                                .arg("AnixArt")
-                                .arg(format!("Новых уведомлений: {count}"))
+                                .args([
+                                    "-a",
+                                    "AnixArt",
+                                    "-i",
+                                    crate::APP_ID,
+                                    "AnixArt",
+                                    &format!("Новых уведомлений: {count}"),
+                                ])
                                 .spawn();
                         }
                         last_count.set(count);
@@ -596,11 +631,40 @@ fn build_shell(
         let poll = poll_notifications.clone();
         move || poll()
     });
-    glib::timeout_add_seconds_local(60, {
-        let poll = poll_notifications.clone();
+    let poll_timer = Rc::new(std::cell::RefCell::new(Some(
+        glib::timeout_add_seconds_local(60, {
+            let poll = poll_notifications.clone();
+            move || {
+                poll();
+                glib::ControlFlow::Continue
+            }
+        }),
+    )));
+    split.connect_destroy({
+        let poll_timer = poll_timer.clone();
+        move |_| {
+            if let Some(id) = poll_timer.borrow_mut().take() {
+                id.remove();
+            }
+        }
+    });
+
+    let on_session_reset: Rc<dyn Fn()> = Rc::new({
+        let nav = nav.clone();
+        let list = list.clone();
+        let open_section = open_section.clone();
+        let last_count = last_count.clone();
+        let notif_badge = notif_badge.clone();
+        let refresh_profile = refresh_profile.clone();
         move || {
-            poll();
-            glib::ControlFlow::Continue
+            last_count.set(-1);
+            notif_badge.set_visible(false);
+            nav.pop_to_tag("root");
+            if let Some(row) = list.row_at_index(0) {
+                list.select_row(Some(&row));
+            }
+            open_section(0);
+            refresh_profile();
         }
     });
 
@@ -611,5 +675,6 @@ fn build_shell(
         nav,
         search_button,
         refresh_profile,
+        on_session_reset,
     }
 }

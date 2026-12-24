@@ -9,7 +9,22 @@ use anixart_api::models::{
 use anixart_api::ApiClient;
 use libadwaita as adw;
 
+use crate::ui::style;
 use crate::{images, runtime, state::AppState};
+
+const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+fn set_detail_status(label: &gtk::Label, text: &str, is_error: bool) {
+    if is_error {
+        label.add_css_class("error");
+        label.remove_css_class("dim-label");
+    } else {
+        label.remove_css_class("error");
+        label.add_css_class("dim-label");
+    }
+    label.set_text(text);
+    label.set_visible(!text.is_empty());
+}
 
 async fn fetch_channels(
     client: &ApiClient,
@@ -29,9 +44,11 @@ async fn fetch_channels(
 fn channel_card(channel: &Channel, on_open: &Rc<dyn Fn(i64)>) -> gtk::Widget {
     let avatar = adw::Avatar::new(48, Some(&channel.title), true);
     if !channel.avatar.is_empty() {
-        let av = avatar.clone();
-        images::load_texture(&channel.avatar, 48, 48, move |texture| {
-            av.set_custom_image(Some(&texture));
+        let weak = avatar.downgrade();
+        images::load_texture(&channel.avatar, 96, 96, move |texture| {
+            if let Some(av) = weak.upgrade() {
+                av.set_custom_image(Some(&texture));
+            }
         });
     }
 
@@ -124,10 +141,17 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
 
+    let refresh = gtk::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Обновить")
+        .valign(gtk::Align::Center)
+        .build();
+
     let create = gtk::Button::with_label("Создать канал");
     create.add_css_class("pill");
     create.add_css_class("suggested-action");
     create.set_valign(gtk::Align::Center);
+    create.set_visible(state.is_authed());
 
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     toolbar.set_margin_top(12);
@@ -135,6 +159,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     toolbar.set_margin_end(16);
     toolbar.append(&filter_bar);
     toolbar.append(&spacer);
+    toolbar.append(&refresh);
     toolbar.append(&create);
 
     let grid = gtk::FlowBox::builder()
@@ -156,6 +181,10 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     let status = gtk::Label::new(None);
     status.add_css_class("dim-label");
     status.set_wrap(true);
+    let retry = gtk::Button::with_label("Повторить");
+    retry.add_css_class("pill");
+    retry.set_halign(gtk::Align::Center);
+    retry.set_visible(false);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     content.set_margin_bottom(24);
@@ -163,6 +192,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     content.append(&grid);
     content.append(&more);
     content.append(&status);
+    content.append(&retry);
     let clamp = adw::Clamp::builder()
         .maximum_size(1080)
         .tightening_threshold(680)
@@ -183,6 +213,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let grid = grid.clone();
         let more = more.clone();
         let status = status.clone();
+        let retry = retry.clone();
         let current_page = current_page.clone();
         let total_pages = total_pages.clone();
         let loading = loading.clone();
@@ -193,6 +224,20 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
             if page != 0 && loading.get() {
                 return;
             }
+            let sub_only = only_subscribed.get();
+            if sub_only && !state.is_authed() {
+                generation.set(generation.get().wrapping_add(1));
+                while let Some(child) = grid.first_child() {
+                    grid.remove(&child);
+                }
+                more.set_visible(false);
+                retry.set_visible(false);
+                status.remove_css_class("error");
+                status.add_css_class("dim-label");
+                status.set_text("Войдите в аккаунт, чтобы видеть подписки");
+                loading.set(false);
+                return;
+            }
             let expected_gen = if page == 0 {
                 let next = generation.get().wrapping_add(1);
                 generation.set(next);
@@ -200,6 +245,9 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                     grid.remove(&child);
                 }
                 more.set_visible(false);
+                retry.set_visible(false);
+                status.remove_css_class("error");
+                status.add_css_class("dim-label");
                 status.set_text("Загрузка…");
                 next
             } else {
@@ -207,7 +255,6 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
             };
             loading.set(true);
             more.set_sensitive(false);
-            let sub_only = only_subscribed.get();
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
@@ -221,6 +268,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 let grid = grid.clone();
                 let more = more.clone();
                 let status = status.clone();
+                let retry = retry.clone();
                 let current_page = current_page.clone();
                 let total_pages = total_pages.clone();
                 let loading = loading.clone();
@@ -241,6 +289,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                             }
                             more.set_visible(i64::from(page) + 1 < i64::from(total_pages.get()));
                             more.set_sensitive(true);
+                            retry.set_visible(false);
                             if page == 0 && response.content.is_empty() {
                                 status.set_text("Каналов пока нет");
                             } else {
@@ -248,10 +297,16 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                             }
                         }
                         Ok(Err(message)) => {
+                            status.add_css_class("error");
+                            status.remove_css_class("dim-label");
                             status.set_text(&message);
+                            retry.set_visible(page == 0);
                             more.set_sensitive(true);
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            retry.set_visible(page == 0);
+                            more.set_sensitive(true);
+                        }
                     }
                 }
             });
@@ -300,17 +355,30 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
             dialog.present(Some(&create));
         }
     });
+    refresh.connect_clicked({
+        let load = load.clone();
+        move |_| load(0)
+    });
+    retry.connect_clicked({
+        let load = load.clone();
+        move |_| load(0)
+    });
     more.connect_clicked({
         let load = load.clone();
         let current_page = current_page.clone();
         move |_| load(current_page.get() + 1)
     });
-    let loaded_once = Rc::new(Cell::new(false));
+    let loaded_epoch: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     scroller.connect_map({
+        let state = state.clone();
         let load = load.clone();
-        let loaded_once = loaded_once.clone();
+        let loaded_epoch = loaded_epoch.clone();
+        let create = create.clone();
         move |_| {
-            if !loaded_once.replace(true) {
+            create.set_visible(state.is_authed());
+            let epoch = state.session_epoch();
+            if loaded_epoch.get() != Some(epoch) {
+                loaded_epoch.set(Some(epoch));
                 load(0);
             }
         }
@@ -341,6 +409,7 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
     let cover_button = gtk::Button::with_label("Обложка");
     cover_button.add_css_class("pill");
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_visible(false);
     actions.append(&edit);
     actions.append(&avatar_button);
     actions.append(&cover_button);
@@ -348,7 +417,11 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
     let status = gtk::Label::new(None);
     status.set_wrap(true);
     status.set_xalign(0.0);
-    status.add_css_class("error");
+    status.set_visible(false);
+    let retry_detail = gtk::Button::with_label("Повторить");
+    retry_detail.add_css_class("pill");
+    retry_detail.set_halign(gtk::Align::Start);
+    retry_detail.set_visible(false);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_top(16);
@@ -361,18 +434,24 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
     content.append(&meta);
     content.append(&actions);
     content.append(&status);
+    content.append(&retry_detail);
     let page = super::style::detail_page("Канал", &content);
 
     let current: Rc<RefCell<Option<Channel>>> = Rc::new(RefCell::new(None));
     let load: Rc<dyn Fn()> = {
         let state = state.clone();
+        let page = page.clone();
         let title = title.clone();
         let description = description.clone();
         let meta = meta.clone();
         let avatar = avatar.clone();
+        let actions = actions.clone();
         let status = status.clone();
+        let retry_detail = retry_detail.clone();
         let current = current.clone();
         Rc::new(move || {
+            retry_detail.set_visible(false);
+            set_detail_status(&status, "Загрузка…", false);
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
@@ -386,16 +465,21 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let state = state.clone();
+                let page = page.clone();
                 let title = title.clone();
                 let description = description.clone();
                 let meta = meta.clone();
                 let avatar = avatar.clone();
+                let actions = actions.clone();
                 let status = status.clone();
+                let retry_detail = retry_detail.clone();
                 let current = current.clone();
                 async move {
                     match receiver.recv().await {
                         Ok(Ok(response)) => match response.channel {
                             Some(channel) => {
+                                page.set_title(&channel.title);
                                 title.set_text(&channel.title);
                                 description.set_text(&channel.description);
                                 meta.set_text(&format!(
@@ -416,18 +500,35 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
                                         }
                                     });
                                 }
+                                let can_manage = state.is_authed() && channel.permission > 0;
+                                actions.set_visible(can_manage);
                                 *current.borrow_mut() = Some(channel);
-                                status.set_text("");
+                                set_detail_status(&status, "", false);
                             }
-                            None => title.set_text("Канал недоступен"),
+                            None => {
+                                actions.set_visible(false);
+                                title.set_text("Канал недоступен");
+                                set_detail_status(&status, "", false);
+                            }
                         },
-                        Ok(Err(message)) => status.set_text(&message),
-                        Err(_) => {}
+                        Ok(Err(message)) => {
+                            set_detail_status(&status, &message, true);
+                            retry_detail.set_visible(true);
+                        }
+                        Err(_) => {
+                            set_detail_status(&status, "Загрузка отменена", true);
+                            retry_detail.set_visible(true);
+                        }
                     }
                 }
             });
         })
     };
+
+    retry_detail.connect_clicked({
+        let load = load.clone();
+        move |_| load()
+    });
 
     edit.connect_clicked({
         let state = state.clone();
@@ -445,30 +546,53 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
     delete.connect_clicked({
         let state = state.clone();
         let status = status.clone();
-        move |_| {
-            let client = state.client();
-            let (sender, receiver) = async_channel::bounded(1);
-            runtime::spawn(async move {
-                let result = match client {
-                    Ok(client) => ChannelApi::new(&client)
-                        .delete(id)
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-                let _ = sender.send(result).await;
-            });
-            glib::spawn_future_local({
-                let status = status.clone();
-                async move {
-                    match receiver.recv().await {
-                        Ok(Ok(())) => status.set_text("Канал удалён"),
-                        Ok(Err(message)) => status.set_text(&message),
-                        Err(_) => {}
-                    }
-                }
-            });
+        let actions = actions.clone();
+        move |btn| {
+            let state = state.clone();
+            let status = status.clone();
+            let actions = actions.clone();
+            style::confirm_destructive(
+                btn,
+                "Удалить канал?",
+                "Канал и его публикации станут недоступны. Это действие нельзя отменить.",
+                "Удалить",
+                true,
+                move || {
+                    actions.set_sensitive(false);
+                    let client = state.client();
+                    let (sender, receiver) = async_channel::bounded(1);
+                    runtime::spawn(async move {
+                        let result = match client {
+                            Ok(client) => ChannelApi::new(&client)
+                                .delete(id)
+                                .await
+                                .map(|_| ())
+                                .map_err(|error| error.to_string()),
+                            Err(error) => Err(error.to_string()),
+                        };
+                        let _ = sender.send(result).await;
+                    });
+                    glib::spawn_future_local({
+                        let status = status.clone();
+                        let actions = actions.clone();
+                        async move {
+                            match receiver.recv().await {
+                                Ok(Ok(())) => {
+                                    actions.set_visible(false);
+                                    set_detail_status(&status, "Канал удалён", false);
+                                }
+                                Ok(Err(message)) => {
+                                    actions.set_sensitive(true);
+                                    set_detail_status(&status, &message, true);
+                                }
+                                Err(_) => {
+                                    actions.set_sensitive(true);
+                                }
+                            }
+                        }
+                    });
+                },
+            );
         }
     });
 
@@ -479,7 +603,7 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
             let load = load.clone();
             move || load()
         });
-        move |_| choose_and_upload(&state, id, false, &status, &reload)
+        move |btn| choose_and_upload(&state, id, false, btn, &status, &reload)
     });
     cover_button.connect_clicked({
         let state = state.clone();
@@ -488,7 +612,7 @@ pub fn detail(state: &AppState, id: i64) -> adw::NavigationPage {
             let load = load.clone();
             move || load()
         });
-        move |_| choose_and_upload(&state, id, true, &status, &reload)
+        move |btn| choose_and_upload(&state, id, true, btn, &status, &reload)
     });
 
     load();
@@ -500,32 +624,38 @@ fn choose_and_upload(
     state: &AppState,
     channel_id: i64,
     is_cover: bool,
+    trigger: &gtk::Button,
     status: &gtk::Label,
     reload: &Rc<dyn Fn()>,
 ) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("Изображения"));
+    filter.add_mime_type("image/*");
+    let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
     let dialog = gtk::FileDialog::builder()
         .title(if is_cover {
             "Обложка канала"
         } else {
             "Аватар канала"
         })
+        .filters(&filters)
         .build();
+    let window = trigger.root().and_downcast::<gtk::Window>();
     let state = state.clone();
+    let trigger = trigger.clone();
     let status = status.clone();
     let reload = reload.clone();
     dialog.open(
-        None::<&gtk::Window>,
+        window.as_ref(),
         None::<&gtk::gio::Cancellable>,
         move |result| {
             let Ok(file) = result else {
                 return;
             };
             let Some(path) = file.path() else {
-                status.set_text("Нет пути к файлу");
-                return;
-            };
-            let Ok(bytes) = std::fs::read(&path) else {
-                status.set_text("Не удалось прочитать файл");
+                set_detail_status(&status, "Нет пути к файлу", true);
                 return;
             };
             let file_name = path
@@ -545,34 +675,46 @@ fn choose_and_upload(
                 _ => "application/octet-stream",
             }
             .to_owned();
+            trigger.set_sensitive(false);
+            set_detail_status(&status, "Загрузка изображения…", false);
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
-                let result = match client {
-                    Ok(client) => {
-                        let api = ChannelApi::new(&client);
-                        let upload = if is_cover {
-                            api.cover_upload(channel_id, &file_name, &mime, bytes).await
-                        } else {
-                            api.avatar_upload(channel_id, &file_name, &mime, bytes)
-                                .await
-                        };
-                        upload.map(|_| ()).map_err(|error| error.to_string())
+                let result = async {
+                    let meta = tokio::fs::metadata(&path)
+                        .await
+                        .map_err(|_| "Не удалось прочитать файл".to_owned())?;
+                    if meta.len() > MAX_UPLOAD_BYTES {
+                        return Err("Файл слишком большой (максимум 10 МБ)".to_owned());
                     }
-                    Err(error) => Err(error.to_string()),
-                };
+                    let bytes = tokio::fs::read(&path)
+                        .await
+                        .map_err(|_| "Не удалось прочитать файл".to_owned())?;
+                    let client = client.map_err(|error| error.to_string())?;
+                    let api = ChannelApi::new(&client);
+                    let upload = if is_cover {
+                        api.cover_upload(channel_id, &file_name, &mime, bytes).await
+                    } else {
+                        api.avatar_upload(channel_id, &file_name, &mime, bytes)
+                            .await
+                    };
+                    upload.map(|_| ()).map_err(|error| error.to_string())
+                }
+                .await;
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let trigger = trigger.clone();
                 let status = status.clone();
                 let reload = reload.clone();
                 async move {
+                    trigger.set_sensitive(true);
                     match receiver.recv().await {
                         Ok(Ok(())) => {
-                            status.set_text("Изображение загружено");
+                            set_detail_status(&status, "Изображение загружено", false);
                             reload();
                         }
-                        Ok(Err(message)) => status.set_text(&message),
+                        Ok(Err(message)) => set_detail_status(&status, &message, true),
                         Err(_) => {}
                     }
                 }
@@ -653,12 +795,14 @@ pub fn editor(state: &AppState, channel: Option<Channel>, on_saved: Rc<dyn Fn()>
         let description = description.clone();
         let commenting = commenting.clone();
         let suggestion = suggestion.clone();
-        move |_| {
+        move |btn| {
             let title_text = title.text().to_string();
             if title_text.trim().is_empty() {
                 error.set_text("Введите название");
                 return;
             }
+            btn.set_sensitive(false);
+            error.set_text("");
             let request = ChannelCreateEditRequest {
                 title: title_text,
                 description: description.text().to_string(),
@@ -683,6 +827,7 @@ pub fn editor(state: &AppState, channel: Option<Channel>, on_saved: Rc<dyn Fn()>
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let btn = btn.clone();
                 let dialog = dialog.clone();
                 let on_saved = on_saved.clone();
                 let error = error.clone();
@@ -692,8 +837,11 @@ pub fn editor(state: &AppState, channel: Option<Channel>, on_saved: Rc<dyn Fn()>
                             dialog.close();
                             on_saved();
                         }
-                        Ok(Err(message)) => error.set_text(&message),
-                        Err(_) => {}
+                        Ok(Err(message)) => {
+                            btn.set_sensitive(true);
+                            error.set_text(&message);
+                        }
+                        Err(_) => btn.set_sensitive(true),
                     }
                 }
             });

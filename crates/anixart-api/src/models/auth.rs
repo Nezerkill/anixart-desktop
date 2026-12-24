@@ -1,5 +1,8 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
+use super::de_default;
 use super::domain::{Profile, ProfileToken};
 
 /// Метаданные кода подтверждения (общие для многих auth-ответов).
@@ -13,7 +16,7 @@ pub struct CodeInputResponse {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SignInResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     #[serde(default)]
     pub profile: Option<Profile>,
@@ -23,17 +26,17 @@ pub struct SignInResponse {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CheckLoginResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub available: bool,
-    #[serde(default, rename = "suggested_logins")]
+    #[serde(default, rename = "suggested_logins", deserialize_with = "de_default")]
     pub suggested_logins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SignUpResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     #[serde(default)]
     pub hash: Option<String>,
@@ -43,25 +46,25 @@ pub struct SignUpResponse {
     pub code_time_left: Option<i64>,
     #[serde(default, rename = "codeTimestampExpires")]
     pub code_timestamp_expires: Option<i64>,
-    #[serde(default, rename = "suggested_logins")]
+    #[serde(default, rename = "suggested_logins", deserialize_with = "de_default")]
     pub suggested_logins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VerifyResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     #[serde(default)]
     pub profile: Option<Profile>,
     #[serde(default, rename = "profileToken")]
     pub profile_token: Option<ProfileToken>,
-    #[serde(default, rename = "suggested_logins")]
+    #[serde(default, rename = "suggested_logins", deserialize_with = "de_default")]
     pub suggested_logins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResendResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     #[serde(default, rename = "code_length")]
     pub code_length: Option<i32>,
@@ -71,7 +74,7 @@ pub struct ResendResponse {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RestoreResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     #[serde(default)]
     pub hash: Option<String>,
@@ -83,7 +86,7 @@ pub struct RestoreResponse {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RestoreVerifyResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     #[serde(default, rename = "attempts_left")]
     pub attempts_left: Option<i32>,
@@ -93,10 +96,19 @@ pub struct RestoreVerifyResponse {
     pub profile_token: Option<ProfileToken>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct SignInForm<'a> {
     pub login: &'a str,
     pub password: &'a str,
+}
+
+impl fmt::Debug for SignInForm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInForm")
+            .field("login", &self.login)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -104,21 +116,39 @@ pub struct CheckLoginForm<'a> {
     pub login: &'a str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct SignUpForm<'a> {
     pub login: &'a str,
     pub email: &'a str,
     pub password: &'a str,
 }
 
+impl fmt::Debug for SignUpForm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignUpForm")
+            .field("login", &self.login)
+            .field("email", &self.email)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Форма подтверждения кода. Поля провайдеров сериализуются camelCase, как на сервере.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct GoogleSignInForm<'a> {
     #[serde(rename = "googleIdToken")]
     pub google_id_token: &'a str,
 }
 
-#[derive(Debug, Serialize)]
+impl fmt::Debug for GoogleSignInForm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleSignInForm")
+            .field("google_id_token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
 pub struct GoogleSignUpForm<'a> {
     pub login: &'a str,
     pub email: &'a str,
@@ -126,10 +156,20 @@ pub struct GoogleSignUpForm<'a> {
     pub google_id_token: &'a str,
 }
 
+impl fmt::Debug for GoogleSignUpForm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleSignUpForm")
+            .field("login", &self.login)
+            .field("email", &self.email)
+            .field("google_id_token", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Ответ `auth/google`: либо готовый профиль с токеном, либо данные для регистрации.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GoogleResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     #[serde(default)]
     pub hash: Option<String>,
@@ -143,11 +183,11 @@ pub struct GoogleResponse {
     pub profile: Option<Profile>,
     #[serde(default, rename = "profileToken")]
     pub profile_token: Option<ProfileToken>,
-    #[serde(default, rename = "suggested_logins")]
+    #[serde(default, rename = "suggested_logins", deserialize_with = "de_default")]
     pub suggested_logins: Vec<String>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Default, Serialize)]
 pub struct VerifyForm {
     pub login: String,
     pub email: String,
@@ -164,8 +204,19 @@ pub struct VerifyForm {
     pub code: String,
 }
 
+impl fmt::Debug for VerifyForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyForm")
+            .field("login", &self.login)
+            .field("email", &self.email)
+            .field("has_password", &!self.password.is_empty())
+            .field("has_tokens", &(!self.google_id_token.is_empty() || !self.vk_access_token.is_empty()))
+            .finish()
+    }
+}
+
 /// Повторная отправка кода (те же поля, что verify, без кода).
-#[derive(Debug, Default, Serialize)]
+#[derive(Default, Serialize)]
 pub struct ResendForm {
     pub login: String,
     pub email: String,
@@ -181,17 +232,36 @@ pub struct ResendForm {
     pub hash: String,
 }
 
+impl fmt::Debug for ResendForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResendForm")
+            .field("login", &self.login)
+            .field("email", &self.email)
+            .field("has_password", &!self.password.is_empty())
+            .finish()
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RestoreForm<'a> {
     pub data: &'a str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct RestoreVerifyForm<'a> {
     pub data: &'a str,
     pub password: &'a str,
     pub hash: &'a str,
     pub code: &'a str,
+}
+
+impl fmt::Debug for RestoreVerifyForm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoreVerifyForm")
+            .field("data", &self.data)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 #[cfg(test)]

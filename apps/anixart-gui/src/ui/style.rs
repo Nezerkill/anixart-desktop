@@ -208,8 +208,8 @@ const APP_CSS: &str = "
 }
 
 .level-badge {
-    border: 1.5px solid #4caf50;
-    color: #57c27a;
+    border: 1.5px solid @success_color;
+    color: @success_color;
     border-radius: 6px;
     padding: 1px 8px;
     font-weight: 700;
@@ -234,13 +234,13 @@ const APP_CSS: &str = "
 }
 
 .social-tg {
-    border: 1.5px solid #2aabee;
-    color: #2aabee;
+    border: 1.5px solid @social_tg_color;
+    color: @social_tg_color;
 }
 
 .social-vk {
-    border: 1.5px solid #5181b8;
-    color: #6296d1;
+    border: 1.5px solid @social_vk_color;
+    color: @social_vk_color;
 }
 
 .notif-badge {
@@ -269,8 +269,8 @@ const APP_CSS: &str = "
 }
 
 .vote-pill {
-    background-color: alpha(#f5c211, 0.18);
-    color: #f5c211;
+    background-color: alpha(@warning_color, 0.16);
+    color: @warning_color;
     border-radius: 999px;
     padding: 2px 9px;
     font-weight: 700;
@@ -278,8 +278,8 @@ const APP_CSS: &str = "
 }
 
 .sub-pill {
-    background-color: alpha(#57c27a, 0.16);
-    color: #57c27a;
+    background-color: alpha(@success_color, 0.15);
+    color: @success_color;
     border-radius: 999px;
     padding: 2px 10px;
     font-weight: 600;
@@ -357,11 +357,22 @@ const APP_CSS: &str = "
 }
 
 .episode-dl-done {
-    color: #57c27a;
+    color: @success_color;
 }
 
 .download-done-label {
-    color: #57c27a;
+    color: @success_color;
+}
+
+.player-overlay popover.background,
+.player-overlay popover > contents,
+.player-overlay popover > arrow {
+    box-shadow: none;
+    filter: none;
+}
+
+.player-status-info {
+    color: rgba(255, 255, 255, 0.90);
 }
 
 .grid-card {
@@ -409,13 +420,13 @@ const APP_CSS: &str = "
 }
 
 .comment-vote-up-active {
-    color: #57c27a;
-    background-color: alpha(#57c27a, 0.15);
+    color: @success_color;
+    background-color: alpha(@success_color, 0.15);
 }
 
 .comment-vote-down-active {
-    color: #e05d5a;
-    background-color: alpha(#e05d5a, 0.15);
+    color: @error_color;
+    background-color: alpha(@error_color, 0.15);
 }
 
 .comment-spoiler-btn {
@@ -432,17 +443,78 @@ const APP_CSS: &str = "
 }
 ";
 
-/// Регистрирует глобальные CSS-стили приложения.
+/// Регистрирует глобальные CSS-стили приложения (приоритет USER + 1 поверх dank-colors.css).
 pub fn install() {
     if let Some(display) = gtk::gdk::Display::default() {
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(APP_CSS);
+        let fallback_tokens = "\
+@define-color success_color #2ec27e;
+@define-color warning_color #e5a50a;
+@define-color error_color #e01b24;
+@define-color social_tg_color #2aabee;
+@define-color social_vk_color #5181b8;
+";
+        provider.load_from_string(&format!("{fallback_tokens}{APP_CSS}"));
         gtk::style_context_add_provider_for_display(
             &display,
             &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
     }
+}
+
+/// Безопасно открывает внешний `http://` или `https://` URL через `xdg-open`.
+pub fn open_http_url(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "Некорректная ссылка".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Открытие разрешено только для http/https ссылок".to_owned());
+    }
+    std::process::Command::new("xdg-open")
+        .arg(parsed.as_str())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Не удалось открыть браузер: {err}"))
+}
+
+/// Безопасно открывает локальный каталог в файловом менеджере через `file://` URI.
+pub fn open_local_dir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("Не удалось открыть каталог: {err}"))?;
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let uri = url::Url::from_directory_path(&canonical)
+        .map_err(|()| "Некорректный путь к каталогу".to_owned())?;
+    std::process::Command::new("xdg-open")
+        .arg(uri.as_str())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Не удалось открыть папку: {err}"))
+}
+
+/// Показывает диалог подтверждения перед деструктивным или массовым действием.
+pub fn confirm_destructive(
+    anchor: &impl IsA<gtk::Widget>,
+    heading: &str,
+    body: &str,
+    confirm_label: &str,
+    destructive: bool,
+    on_confirm: impl Fn() + 'static,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    dialog.add_response("cancel", "Отмена");
+    dialog.add_response("confirm", confirm_label);
+    if destructive {
+        dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    } else {
+        dialog.set_response_appearance("confirm", adw::ResponseAppearance::Suggested);
+    }
+    dialog.connect_response(Some("confirm"), move |_, _| on_confirm());
+    let parent = anchor.root().and_downcast::<gtk::Window>();
+    dialog.present(parent.as_ref());
 }
 
 /// Единая постер-карточка релиза для Главной и Закладок.
@@ -528,6 +600,7 @@ pub fn release_poster_card(release: &Release, on_open: &Rc<dyn Fn(i64)>) -> gtk:
     let button = gtk::Button::new();
     button.add_css_class("flat");
     button.add_css_class("release-card");
+    button.set_tooltip_text(Some(name));
     button.set_child(Some(&card));
     let id = release.id;
     let on_open = on_open.clone();
@@ -574,19 +647,24 @@ pub fn segmented_switcher(stack: &gtk::Stack, tabs: &[(&str, &str)]) -> gtk::Box
         buttons.push((btn, (*name).to_owned()));
     }
 
-    let all_buttons: Vec<gtk::Button> = buttons.iter().map(|(b, _)| b.clone()).collect();
+    let all_buttons: Vec<(gtk::Button, String)> = buttons.clone();
     for (btn, name) in buttons {
         let stack = stack.clone();
-        let all = all_buttons.clone();
-        let active_btn = btn.clone();
         btn.connect_clicked(move |_| {
-            for b in &all {
-                b.remove_css_class("segmented-btn-active");
-            }
-            active_btn.add_css_class("segmented-btn-active");
             stack.set_visible_child_name(&name);
         });
     }
+
+    stack.connect_visible_child_name_notify(move |st| {
+        let visible = st.visible_child_name();
+        for (btn, name) in &all_buttons {
+            if visible.as_deref() == Some(name.as_str()) {
+                btn.add_css_class("segmented-btn-active");
+            } else {
+                btn.remove_css_class("segmented-btn-active");
+            }
+        }
+    });
 
     bar
 }

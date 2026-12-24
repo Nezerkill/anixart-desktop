@@ -8,6 +8,7 @@ use anixart_api::models::{
 };
 use libadwaita as adw;
 
+use crate::ui::style;
 use crate::{images, runtime, state::AppState};
 
 const SORT_LABELS: [&str; 3] = ["Сначала новые", "Популярные", "Сначала старые"];
@@ -225,6 +226,7 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
     let author = gtk::Label::new(Some(login));
     author.add_css_class("heading");
     author.set_xalign(0.0);
+    author.set_ellipsize(gtk::pango::EllipsizeMode::End);
     header.append(&author);
 
     if comment.profile.as_ref().is_some_and(|p| p.is_verified) {
@@ -270,7 +272,7 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
         message_label.add_css_class("dim-label");
     }
 
-    if comment.is_spoiler && !comment.is_deleted {
+    let reveal_btn_opt = if comment.is_spoiler && !comment.is_deleted {
         let reveal_btn = gtk::Button::with_label("Спойлер — нажмите, чтобы показать");
         reveal_btn.add_css_class("flat");
         reveal_btn.add_css_class("comment-spoiler-btn");
@@ -285,9 +287,11 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
         });
         body_slot.append(&reveal_btn);
         body_slot.append(&message_label);
+        Some(reveal_btn)
     } else {
         body_slot.append(&message_label);
-    }
+        None
+    };
 
     // Панель действий: лайк / счётчик / дизлайк / ответить / ответы / удалить.
     let initial_score = if comment.likes_count != 0 {
@@ -375,7 +379,7 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
     actions.append(&score_label);
     actions.append(&down_btn);
 
-    if !comment.is_deleted {
+    let reply_btn_opt = if !comment.is_deleted {
         let reply_btn = gtk::Button::with_label("Ответить");
         reply_btn.add_css_class("flat");
         reply_btn.add_css_class("caption");
@@ -396,7 +400,10 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
             }
         });
         actions.append(&reply_btn);
-    }
+        Some(reply_btn)
+    } else {
+        None
+    };
 
     // Ветка ответов (для корневых комментариев с reply_count > 0).
     let replies_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -420,10 +427,16 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
         more_replies.set_halign(gtk::Align::Start);
         more_replies.set_visible(false);
 
+        let replies_spinner = gtk::Spinner::new();
+        replies_spinner.set_halign(gtk::Align::Start);
+        replies_spinner.set_visible(false);
+        replies_box.append(&replies_spinner);
+
         let load_replies: Rc<dyn Fn(u32)> = {
             let context = context.clone();
             let replies_box = replies_box.clone();
             let more_replies = more_replies.clone();
+            let replies_spinner = replies_spinner.clone();
             let replies_loaded = replies_loaded.clone();
             let replies_loading = replies_loading.clone();
             let replies_page = replies_page.clone();
@@ -433,6 +446,10 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
                     return;
                 }
                 more_replies.set_sensitive(false);
+                if page == 0 {
+                    replies_spinner.set_visible(true);
+                    replies_spinner.start();
+                }
                 let client = context.state.client();
                 let (sender, receiver) = async_channel::bounded(1);
                 runtime::spawn(async move {
@@ -449,10 +466,13 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
                     let context = context.clone();
                     let replies_box = replies_box.clone();
                     let more_replies = more_replies.clone();
+                    let replies_spinner = replies_spinner.clone();
                     let replies_loaded = replies_loaded.clone();
                     let replies_loading = replies_loading.clone();
                     let replies_page = replies_page.clone();
                     async move {
+                        replies_spinner.stop();
+                        replies_spinner.set_visible(false);
                         match receiver.recv().await {
                             Ok(Ok(response)) => {
                                 replies_loaded.set(true);
@@ -529,46 +549,74 @@ fn comment_card(comment: &ReleaseComment, context: &RowContext, is_reply_item: b
             let message_label = message_label.clone();
             let up_btn = up_btn.clone();
             let down_btn = down_btn.clone();
+            let reply_btn_opt = reply_btn_opt.clone();
+            let reveal_btn_opt = reveal_btn_opt.clone();
             let comment_id = comment.id;
             move |btn| {
-                btn.set_sensitive(false);
-                let client = context.state.client();
-                let (sender, receiver) = async_channel::bounded(1);
-                runtime::spawn(async move {
-                    let result = match client {
-                        Ok(client) => ReleaseCommentApi::new(&client)
-                            .delete(comment_id)
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
-                    };
-                    let _ = sender.send(result).await;
-                });
-                glib::spawn_future_local({
-                    let status = context.status.clone();
-                    let message_label = message_label.clone();
-                    let up_btn = up_btn.clone();
-                    let down_btn = down_btn.clone();
-                    let btn = btn.clone();
-                    async move {
-                        match receiver.recv().await {
-                            Ok(Ok(())) => {
-                                message_label.set_text("Комментарий удалён");
-                                message_label.add_css_class("dim-label");
-                                message_label.set_visible(true);
-                                up_btn.set_sensitive(false);
-                                down_btn.set_sensitive(false);
-                                btn.set_visible(false);
+                let btn_for_cb = btn.clone();
+                let context = context.clone();
+                let message_label = message_label.clone();
+                let up_btn = up_btn.clone();
+                let down_btn = down_btn.clone();
+                let reply_btn_opt = reply_btn_opt.clone();
+                let reveal_btn_opt = reveal_btn_opt.clone();
+                style::confirm_destructive(
+                    btn,
+                    "Удалить комментарий?",
+                    "Это действие нельзя отменить.",
+                    "Удалить",
+                    true,
+                    move || {
+                        let btn = btn_for_cb.clone();
+                        btn.set_sensitive(false);
+                        let client = context.state.client();
+                        let (sender, receiver) = async_channel::bounded(1);
+                        runtime::spawn(async move {
+                            let result = match client {
+                                Ok(client) => ReleaseCommentApi::new(&client)
+                                    .delete(comment_id)
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = sender.send(result).await;
+                        });
+                        glib::spawn_future_local({
+                            let status = context.status.clone();
+                            let message_label = message_label.clone();
+                            let up_btn = up_btn.clone();
+                            let down_btn = down_btn.clone();
+                            let reply_btn_opt = reply_btn_opt.clone();
+                            let reveal_btn_opt = reveal_btn_opt.clone();
+                            let btn = btn.clone();
+                            async move {
+                                match receiver.recv().await {
+                                    Ok(Ok(())) => {
+                                        if let Some(rev) = reveal_btn_opt {
+                                            rev.set_visible(false);
+                                        }
+                                        if let Some(rep) = reply_btn_opt {
+                                            rep.set_visible(false);
+                                        }
+                                        message_label.set_text("Комментарий удалён");
+                                        message_label.add_css_class("dim-label");
+                                        message_label.set_selectable(false);
+                                        message_label.set_visible(true);
+                                        up_btn.set_sensitive(false);
+                                        down_btn.set_sensitive(false);
+                                        btn.set_visible(false);
+                                    }
+                                    Ok(Err(message)) => {
+                                        status.set_text(&message);
+                                        btn.set_sensitive(true);
+                                    }
+                                    Err(_) => {}
+                                }
                             }
-                            Ok(Err(message)) => {
-                                status.set_text(&message);
-                                btn.set_sensitive(true);
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                });
+                        });
+                    },
+                );
             }
         });
         actions.append(&delete_btn);
@@ -671,12 +719,28 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
     status.set_xalign(0.0);
     status.add_css_class("error");
 
+    let list_spinner = gtk::Spinner::new();
+    list_spinner.set_halign(gtk::Align::Center);
+    list_spinner.set_margin_top(12);
+    list_spinner.set_margin_bottom(12);
+    list_spinner.set_visible(false);
+
+    let retry_btn = gtk::Button::with_label("Повторить");
+    retry_btn.add_css_class("pill");
+    retry_btn.set_halign(gtk::Align::Start);
+    retry_btn.set_visible(false);
+
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    status_row.append(&status);
+    status_row.append(&retry_btn);
+
     let container = gtk::Box::new(gtk::Orientation::Vertical, 12);
     container.set_margin_top(16);
     container.append(&header_bar);
     container.append(&reply_box);
     container.append(&input);
-    container.append(&status);
+    container.append(&status_row);
+    container.append(&list_spinner);
     container.append(&list);
     container.append(&empty_label);
     container.append(&more);
@@ -709,6 +773,8 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
     let load: Rc<dyn Fn(u32)> = {
         let state = state.clone();
         let list = list.clone();
+        let list_spinner = list_spinner.clone();
+        let retry_btn = retry_btn.clone();
         let empty_label = empty_label.clone();
         let count_pill = count_pill.clone();
         let more = more.clone();
@@ -730,10 +796,14 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                     list.remove(&child);
                 }
                 empty_label.set_visible(false);
+                more.set_visible(false);
+                list_spinner.set_visible(true);
+                list_spinner.start();
                 next
             } else {
                 load_gen.get()
             };
+            retry_btn.set_visible(false);
             loading.set(true);
             more.set_sensitive(false);
             let sort = current_sort.get();
@@ -751,6 +821,8 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
             });
             glib::spawn_future_local({
                 let list = list.clone();
+                let list_spinner = list_spinner.clone();
+                let retry_btn = retry_btn.clone();
                 let empty_label = empty_label.clone();
                 let count_pill = count_pill.clone();
                 let more = more.clone();
@@ -765,6 +837,8 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                     if load_gen.get() != expected_gen {
                         return;
                     }
+                    list_spinner.stop();
+                    list_spinner.set_visible(false);
                     match received {
                         Ok(Ok(response)) => {
                             current_page.set(page);
@@ -786,10 +860,12 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                             more.set_visible(i64::from(page) + 1 < i64::from(total_pages.get()));
                             more.set_sensitive(true);
                             status.set_text("");
+                            retry_btn.set_visible(false);
                         }
                         Ok(Err(message)) => {
                             status.set_text(&message);
                             more.set_sensitive(true);
+                            retry_btn.set_visible(page == 0);
                         }
                         Err(_) => {}
                     }
@@ -798,6 +874,11 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
             });
         })
     };
+
+    retry_btn.connect_clicked({
+        let load = load.clone();
+        move |_| load(0)
+    });
 
     sort_dropdown.connect_selected_notify({
         let current_sort = current_sort.clone();
@@ -827,6 +908,7 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
         }
     });
 
+    let submitting = Rc::new(Cell::new(false));
     let submit: Rc<dyn Fn()> = Rc::new({
         let state = state.clone();
         let entry = entry.clone();
@@ -836,7 +918,11 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
         let load = load.clone();
         let reply_target = reply_target.clone();
         let reply_box = reply_box.clone();
+        let submitting = submitting.clone();
         move || {
+            if submitting.get() {
+                return;
+            }
             let message = entry.text().to_string();
             if message.trim().is_empty() {
                 return;
@@ -845,6 +931,7 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                 status.set_text("Войдите в аккаунт, чтобы оставлять комментарии");
                 return;
             }
+            submitting.set(true);
             send.set_sensitive(false);
             let mut request = CommentAddRequest::new(message);
             request.spoiler = spoiler_check.is_active();
@@ -877,6 +964,7 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                 let load = load.clone();
                 let reply_target = reply_target.clone();
                 let reply_box = reply_box.clone();
+                let submitting = submitting.clone();
                 async move {
                     match receiver.recv().await {
                         Ok(Ok(response)) if response.code == 0 => {
@@ -893,6 +981,7 @@ pub fn section(state: &AppState, release_id: i64) -> gtk::Widget {
                         Ok(Err(message)) => status.set_text(&message),
                         Err(_) => {}
                     }
+                    submitting.set(false);
                     send.set_sensitive(true);
                 }
             });

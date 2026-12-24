@@ -1,5 +1,6 @@
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use anixart_api::endpoints::{HistoryApi, ProfileApi};
@@ -8,6 +9,7 @@ use anixart_api::models::{
 };
 use libadwaita as adw;
 
+use crate::ui::style;
 use crate::{images, runtime, state::AppState};
 
 const MONTHS_SHORT: [&str; 12] = [
@@ -137,21 +139,33 @@ fn format_dynamic_date(item: &WatchDynamic) -> String {
     }
 }
 
-fn social_url(prefix: &str, raw: &str) -> String {
+fn social_url(prefix: &str, allowed_hosts: &[&str], raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_owned()
     } else {
-        format!("{prefix}{}", trimmed.trim_start_matches('@'))
+        let handle = trimmed.trim_start_matches('@').trim_start_matches('/');
+        if handle.is_empty() || handle.chars().any(char::is_whitespace) {
+            return None;
+        }
+        format!("{prefix}{handle}")
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
     }
-}
-
-fn open_external(url: String) {
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host_ok = allowed_hosts
+        .iter()
+        .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")));
+    host_ok.then(|| parsed.to_string())
 }
 
 fn add_social_button(
-    container: &gtk::Box,
+    container: &adw::WrapBox,
     label: &str,
     css_class: Option<&str>,
     url: String,
@@ -163,7 +177,9 @@ fn add_social_button(
         btn.add_css_class(class);
     }
     btn.set_tooltip_text(Some(tooltip));
-    btn.connect_clicked(move |_| open_external(url.clone()));
+    btn.connect_clicked(move |_| {
+        let _ = style::open_http_url(&url);
+    });
     container.append(&btn);
 }
 
@@ -378,9 +394,11 @@ fn append_preference_line(container: &gtk::Box, title: &str, items: &[ProfilePre
 fn build_hero_card(profile: &Profile, refresh: &gtk::Button) -> gtk::Box {
     let avatar = adw::Avatar::new(92, Some(&profile.login), true);
     if let Some(url) = profile.avatar.clone() {
-        let avatar_for_load = avatar.clone();
-        images::load_texture(&url, 92, 92, move |texture| {
-            avatar_for_load.set_custom_image(Some(&texture));
+        let weak = avatar.downgrade();
+        images::load_texture(&url, 184, 184, move |texture| {
+            if let Some(av) = weak.upgrade() {
+                av.set_custom_image(Some(&texture));
+            }
         });
     }
     let avatar_overlay = gtk::Overlay::new();
@@ -400,6 +418,7 @@ fn build_hero_card(profile: &Profile, refresh: &gtk::Button) -> gtk::Box {
     let login = gtk::Label::new(Some(&profile.login));
     login.add_css_class("title-1");
     login.set_xalign(0.0);
+    login.set_ellipsize(gtk::pango::EllipsizeMode::End);
     name_row.append(&login);
 
     if let Some(badge) = &profile.badge {
@@ -471,25 +490,15 @@ fn build_hero_card(profile: &Profile, refresh: &gtk::Button) -> gtk::Box {
     top_actions.append(refresh);
     right_col.append(&top_actions);
 
-    let socials = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let socials = adw::WrapBox::new();
+    socials.set_child_spacing(6);
+    socials.set_line_spacing(6);
     socials.set_halign(gtk::Align::End);
-    if !profile.tg_page.trim().is_empty() {
-        add_social_button(
-            &socials,
-            "Telegram",
-            Some("social-tg"),
-            social_url("https://t.me/", &profile.tg_page),
-            &profile.tg_page,
-        );
+    if let Some(url) = social_url("https://t.me/", &["t.me", "telegram.me"], &profile.tg_page) {
+        add_social_button(&socials, "Telegram", Some("social-tg"), url, &profile.tg_page);
     }
-    if !profile.vk_page.trim().is_empty() {
-        add_social_button(
-            &socials,
-            "VK",
-            Some("social-vk"),
-            social_url("https://vk.com/", &profile.vk_page),
-            &profile.vk_page,
-        );
+    if let Some(url) = social_url("https://vk.com/", &["vk.com", "vk.ru"], &profile.vk_page) {
+        add_social_button(&socials, "VK", Some("social-vk"), url, &profile.vk_page);
     }
     if !profile.discord_page.trim().is_empty() {
         let badge = gtk::Label::new(Some(&format!("Discord: {}", profile.discord_page.trim())));
@@ -497,23 +506,15 @@ fn build_hero_card(profile: &Profile, refresh: &gtk::Button) -> gtk::Box {
         badge.add_css_class("dim-label");
         socials.append(&badge);
     }
-    if !profile.inst_page.trim().is_empty() {
-        add_social_button(
-            &socials,
-            "Instagram",
-            None,
-            social_url("https://instagram.com/", &profile.inst_page),
-            &profile.inst_page,
-        );
+    if let Some(url) = social_url(
+        "https://instagram.com/",
+        &["instagram.com"],
+        &profile.inst_page,
+    ) {
+        add_social_button(&socials, "Instagram", None, url, &profile.inst_page);
     }
-    if !profile.tt_page.trim().is_empty() {
-        add_social_button(
-            &socials,
-            "TikTok",
-            None,
-            social_url("https://tiktok.com/@", &profile.tt_page),
-            &profile.tt_page,
-        );
+    if let Some(url) = social_url("https://tiktok.com/@", &["tiktok.com"], &profile.tt_page) {
+        add_social_button(&socials, "TikTok", None, url, &profile.tt_page);
     }
     if socials.first_child().is_some() {
         right_col.append(&socials);
@@ -564,9 +565,11 @@ fn build_friends_card(profile: &Profile) -> gtk::Box {
         let av = adw::Avatar::new(38, Some(&friend.login), true);
         av.set_tooltip_text(Some(&friend.login));
         if let Some(url) = friend.avatar.clone() {
-            let av_for_load = av.clone();
-            images::load_texture(&url, 38, 38, move |texture| {
-                av_for_load.set_custom_image(Some(&texture));
+            let weak = av.downgrade();
+            images::load_texture(&url, 76, 76, move |texture| {
+                if let Some(av) = weak.upgrade() {
+                    av.set_custom_image(Some(&texture));
+                }
             });
         }
         avatars.append(&av);
@@ -1005,8 +1008,9 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         .vexpand(true)
         .build();
 
-    type ReloadSlot = Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>>;
-    let load_slot: ReloadSlot = Rc::new(std::cell::RefCell::new(None));
+    type WeakReloadSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
+    let load_slot: WeakReloadSlot = Rc::new(RefCell::new(None));
+    let load_gen = Rc::new(Cell::new(0u64));
 
     let render: Rc<dyn Fn(ProfileBundle)> = Rc::new({
         let root_box = root_box.clone();
@@ -1025,7 +1029,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
             refresh.connect_clicked({
                 let load_slot = load_slot.clone();
                 move |_| {
-                    if let Some(load) = load_slot.borrow().as_ref() {
+                    if let Some(load) = load_slot.borrow().as_ref().and_then(Weak::upgrade) {
                         load();
                     }
                 }
@@ -1035,11 +1039,17 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 root_box.append(&build_hero_card(profile, &refresh));
                 root_box.append(&build_friends_card(profile));
 
-                // Две колонки для ПК: Статистика (слева) и Динамика просмотра (справа).
-                let grid = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-                grid.set_homogeneous(true);
-                grid.append(&build_stats_card(profile, &on_open));
-                grid.append(&build_dynamics_card(profile));
+                // Адаптивная сетка: 2 колонки на широком экране, 1 колонка на узком.
+                let grid = gtk::FlowBox::builder()
+                    .selection_mode(gtk::SelectionMode::None)
+                    .min_children_per_line(1)
+                    .max_children_per_line(2)
+                    .row_spacing(14)
+                    .column_spacing(14)
+                    .homogeneous(true)
+                    .build();
+                grid.insert(&build_stats_card(profile, &on_open), -1);
+                grid.insert(&build_dynamics_card(profile), -1);
                 root_box.append(&grid);
 
                 let history = if !profile.history.is_empty() {
@@ -1068,7 +1078,24 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let state = state.clone();
         let root_box = root_box.clone();
         let render = render.clone();
+        let load_gen = load_gen.clone();
+        let load_slot = load_slot.clone();
         move || {
+            let expected_gen = load_gen.get().wrapping_add(1);
+            load_gen.set(expected_gen);
+            if !state.is_authed() {
+                while let Some(child) = root_box.first_child() {
+                    root_box.remove(&child);
+                }
+                let empty = adw::StatusPage::builder()
+                    .title("Войдите в аккаунт")
+                    .description("Профиль, статистика и история доступны после входа")
+                    .icon_name("avatar-default-symbolic")
+                    .build();
+                root_box.append(&empty);
+                return;
+            }
+            let expected_epoch = state.session_epoch();
             let client = state.client();
             let profile_id = state.profile_id();
             let (sender, receiver) = async_channel::bounded(1);
@@ -1119,8 +1146,17 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 let state = state.clone();
                 let root_box = root_box.clone();
                 let render = render.clone();
+                let load_gen = load_gen.clone();
+                let load_slot = load_slot.clone();
                 async move {
-                    match receiver.recv().await {
+                    let received = receiver.recv().await;
+                    if load_gen.get() != expected_gen
+                        || state.session_epoch() != expected_epoch
+                        || !state.is_authed()
+                    {
+                        return;
+                    }
+                    match received {
                         Ok(Ok(bundle)) => {
                             if let Some(profile) = &bundle.profile {
                                 state.set_profile(Some(profile.clone()));
@@ -1131,9 +1167,25 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                             while let Some(child) = root_box.first_child() {
                                 root_box.remove(&child);
                             }
-                            let err = gtk::Label::new(Some(&message));
-                            err.add_css_class("error");
-                            err.set_wrap(true);
+                            let retry = gtk::Button::with_label("Повторить");
+                            retry.add_css_class("pill");
+                            retry.set_halign(gtk::Align::Center);
+                            retry.connect_clicked({
+                                let load_slot = load_slot.clone();
+                                move |_| {
+                                    if let Some(load) =
+                                        load_slot.borrow().as_ref().and_then(Weak::upgrade)
+                                    {
+                                        load();
+                                    }
+                                }
+                            });
+                            let err = adw::StatusPage::builder()
+                                .title("Не удалось загрузить профиль")
+                                .description(&message)
+                                .icon_name("dialog-error-symbolic")
+                                .child(&retry)
+                                .build();
                             root_box.append(&err);
                         }
                         Err(_) => {}
@@ -1142,7 +1194,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
             });
         }
     });
-    *load_slot.borrow_mut() = Some(load.clone());
+    *load_slot.borrow_mut() = Some(Rc::downgrade(&load));
 
     scroller.connect_map(move |_| load());
     scroller.upcast()

@@ -1,12 +1,15 @@
 use serde::Deserialize;
 
+use super::de_default;
 use super::{Episode, Source, Type};
 
 /// Ответ `GET episode/{releaseId}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TypesResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub types: Vec<Type>,
 }
 
@@ -14,7 +17,9 @@ pub struct TypesResponse {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct SourcesResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub sources: Vec<Source>,
 }
 
@@ -22,7 +27,9 @@ pub struct SourcesResponse {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct EpisodeResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub episodes: Vec<Episode>,
 }
 
@@ -30,6 +37,7 @@ pub struct EpisodeResponse {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct EpisodeTargetResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     pub episode: Option<Episode>,
 }

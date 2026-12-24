@@ -230,74 +230,107 @@ pub enum ArticleData {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ParagraphData {
+    #[serde(default, deserialize_with = "de_default")]
     pub text: String,
-    #[serde(rename = "text_length")]
+    #[serde(rename = "text_length", default, deserialize_with = "de_default")]
     pub text_length: i64,
-    #[serde(rename = "isExpandAvailable")]
+    #[serde(
+        rename = "isExpandAvailable",
+        alias = "is_expand_available",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub is_expand_available: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct HeaderData {
+    #[serde(default, deserialize_with = "de_default")]
     pub text: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub level: i32,
-    #[serde(rename = "text_length")]
+    #[serde(rename = "text_length", default, deserialize_with = "de_default")]
     pub text_length: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct QuoteData {
+    #[serde(default, deserialize_with = "de_default")]
     pub text: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub caption: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub alignment: String,
-    #[serde(rename = "text_length")]
+    #[serde(rename = "text_length", default, deserialize_with = "de_default")]
     pub text_length: i64,
-    #[serde(rename = "caption_length")]
+    #[serde(rename = "caption_length", default, deserialize_with = "de_default")]
     pub caption_length: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ListData {
+    #[serde(default, deserialize_with = "de_default")]
     pub style: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub items: Vec<String>,
-    #[serde(rename = "item_count")]
+    #[serde(rename = "item_count", default, deserialize_with = "de_default")]
     pub item_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MediaFile {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub hash: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub url: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub width: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub height: i32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MediaData {
+    #[serde(default, deserialize_with = "de_default")]
     pub items: Vec<MediaFile>,
-    #[serde(rename = "item_count")]
+    #[serde(rename = "item_count", default, deserialize_with = "de_default")]
     pub item_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct EmbedData {
+    #[serde(default, deserialize_with = "de_default")]
     pub hash: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub url: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub service: String,
-    #[serde(rename = "siteName")]
+    #[serde(
+        rename = "siteName",
+        alias = "site_name",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub site_name: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub description: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub width: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub height: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub image: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub embed: String,
 }
 

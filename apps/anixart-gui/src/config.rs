@@ -1,4 +1,8 @@
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `~/.config/anixart/config.json` (или `$XDG_CONFIG_HOME`).
 fn config_path() -> Option<PathBuf> {
@@ -16,22 +20,52 @@ fn config_path() -> Option<PathBuf> {
 }
 
 fn read_config() -> serde_json::Value {
-    config_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    let Some(path) = config_path() else {
+        return serde_json::json!({});
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return serde_json::json!({});
+    };
+    match serde_json::from_str(&text) {
+        Ok(val) => val,
+        Err(_) => {
+            // Сохраняем копию повреждённого файла, чтобы следующая запись не стёрла его бесследно.
+            let backup = path.with_extension("json.corrupt.bak");
+            if !backup.exists() {
+                let _ = std::fs::copy(&path, &backup);
+            }
+            serde_json::json!({})
+        }
+    }
 }
 
 fn write_config(value: &serde_json::Value) {
     let Some(path) = config_path() else {
         return;
     };
+    let Ok(content) = serde_json::to_string_pretty(value) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let content = serde_json::to_string_pretty(value).unwrap_or_default();
-    if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })()
+    .is_ok();
+    if !write_ok {
         let _ = std::fs::remove_file(&tmp);
     }
 }

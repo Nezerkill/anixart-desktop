@@ -37,7 +37,7 @@ impl<'a> ReleaseCommentApi<'a> {
     ) -> Result<PageableResponse<ReleaseComment>, ApiError> {
         let sort = sort.to_string();
         self.client
-            .get_optional_authed(
+            .post_optional_authed_query(
                 &format!("release/comment/replies/{comment_id}/{page}"),
                 &[("sort", &sort)],
             )

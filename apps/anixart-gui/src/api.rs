@@ -99,13 +99,13 @@ pub fn login(
                         .map(|token| (token.token, profile))
                         .ok_or_else(|| "сервер не вернул токен".to_owned())
                 }
-                Err(ApiError::Api { code, body }) => Err(match code {
+                Err(ApiError::Api { code, .. }) => Err(match code {
                     2 => "Неверный логин".to_owned(),
                     3 => "Неверный пароль".to_owned(),
                     402 => "Аккаунт заблокирован".to_owned(),
                     403 => "Аккаунт заблокирован навсегда".to_owned(),
                     1 => "Сервер отклонил вход (код 1). Проверьте логин и пароль; если данные верны — подождите: возможно, сработало ограничение частоты попыток.".to_owned(),
-                    other => format!("Ошибка сервера, код {other}: {body}"),
+                    other => format!("Ошибка сервера (код {other})"),
                 }),
                 Err(error) => Err(error.to_string()),
             },
@@ -126,7 +126,17 @@ pub fn google_login(
 ) -> async_channel::Receiver<Result<GoogleOutcome, String>> {
     let (sender, receiver) = async_channel::bounded(1);
     runtime::spawn(async move {
-        let http = reqwest::Client::new();
+        let http = match reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+        {
+            Ok(http) => http,
+            Err(err) => {
+                let _ = sender.send(Err(format!("HTTP-клиент: {err}"))).await;
+                return;
+            }
+        };
         let result = async {
             let id_token =
                 google_oauth::exchange_code(&http, &config, &code, &verifier, &redirect_uri)
@@ -140,20 +150,19 @@ pub fn google_login(
                 Err(ApiError::Api { code: 3, body }) => {
                     Ok(register_from_error(id_token, body))
                 }
-                Err(ApiError::Api { code, body }) => {
-                    // Диагностика: показываем aud/email из id_token, но не сам токен.
+                Err(ApiError::Api { code, .. }) => {
+                    // Диагностика: показываем aud/email из id_token, но не сам токен и не сырой body.
                     let claims = google_oauth::id_token_claims(&id_token);
                     let field = |name: &str| {
                         claims
                             .as_ref()
                             .and_then(|claims| claims.get(name))
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "?".to_owned())
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("?")
+                            .to_owned()
                     };
                     Err(format!(
-                        "auth/google отклонил токен: код {code}, aud={}, iss={}, email={}, ответ сервера={body}",
-                        field("aud"),
-                        field("iss"),
+                        "auth/google отклонил токен (код {code}, email={})",
                         field("email"),
                     ))
                 }

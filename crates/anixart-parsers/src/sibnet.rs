@@ -1,7 +1,8 @@
 use regex::Regex;
+use url::Url;
 
 use crate::http::Http;
-use crate::{ParsedVideo, ParserError, Stream};
+use crate::{normalize_url, ParsedVideo, ParserError, Stream};
 
 /// Путь к видео из HTML-страницы Sibnet (`src: "..."`).
 #[must_use]
@@ -10,30 +11,34 @@ pub fn extract_path(html: &str) -> Option<String> {
     regex.captures(html).map(|captures| captures[1].to_owned())
 }
 
+fn resolve_location(base: &str, location: &str) -> Result<String, ParserError> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_owned());
+    }
+    if loc.starts_with("//") {
+        return Ok(normalize_url(loc));
+    }
+    let base_url = Url::parse(base).map_err(|_| ParserError::Extract("sibnet: невалидный URL"))?;
+    base_url
+        .join(loc)
+        .map(|u| u.to_string())
+        .map_err(|_| ParserError::Extract("sibnet: невалидный Location"))
+}
+
 pub async fn parse(url: &str, http: &Http) -> Result<ParsedVideo, ParserError> {
     let page_url = url;
     let html = http.get_text(url).await?;
     let path = extract_path(&html).ok_or(ParserError::Extract("sibnet: src не найден"))?;
-    let full = format!("https://video.sibnet.ru{path}");
+    let full = resolve_location("https://video.sibnet.ru/", &path)?;
     let first = http
         .head_location(&full, &[("Referer", url)])
         .await?
         .ok_or(ParserError::Extract("sibnet: нет первого редиректа"))?;
-    let second_request = if first.starts_with("http") {
-        first.clone()
-    } else {
-        format!("https:{first}")
-    };
+    let second_request = resolve_location(&full, &first)?;
     let second = http.head_location(&second_request, &[]).await?;
     let video_url = match second {
-        Some(location) => {
-            let location = if location.starts_with("http") {
-                location
-            } else {
-                format!("https:{location}")
-            };
-            location.replace(":443", "")
-        }
+        Some(location) => resolve_location(&second_request, &location)?.replace(":443", ""),
         None => second_request,
     };
     Ok(ParsedVideo {

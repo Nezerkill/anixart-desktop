@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -13,10 +14,12 @@ use crate::mpv::{MpvSurface, PlayOptions};
 use crate::runtime;
 use crate::state::AppState;
 use crate::ui::episodes::{resolve, EpisodeRef, Resolved};
+use crate::ui::style;
 use crate::upscale::UpscaleMode;
 
 type HttpHeaders = (Option<String>, Option<String>);
 type CloseSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type WeakCloseSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
 type PipDone = Option<Box<dyn FnOnce()>>;
 type PipFn = Rc<dyn Fn(bool, PipDone)>;
 
@@ -70,25 +73,35 @@ fn hyprctl_eval_lua(lua: &str) -> bool {
     !lower.contains("error:") && !lower.contains("unknown request")
 }
 
-/// Находит окно AnixArt в Hyprland, переводит его в плавающий закреплённый PiP в правом нижнем углу.
+fn is_valid_hypr_address(addr: &str) -> bool {
+    addr.strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Находит окно AnixArt в Hyprland по PID процесса (или APP_ID), переводит его в плавающий закреплённый PiP.
 /// Поддерживает как Hyprland 0.57+ (Lua `hl.dsp.window.*`), так и классический `hyprctl dispatch`.
 fn hypr_enter_pip() -> Option<HyprPipInfo> {
     if !is_hyprland() {
         return None;
     }
+    let my_pid = i64::from(std::process::id());
     let clients = hyprctl_json(&["clients"])?;
-    let client = clients
-        .as_array()?
+    let arr = clients.as_array()?;
+    let client = arr
         .iter()
-        .find(|c| {
-            c.get("class")
-                .and_then(|v| v.as_str())
-                .is_some_and(|cls| cls.eq_ignore_ascii_case("com.swiftsoft.anixartd.desktop"))
-        })
-        .cloned()
-        .or_else(|| hyprctl_json(&["activewindow"]))?;
+        .find(|c| c.get("pid").and_then(|v| v.as_i64()) == Some(my_pid))
+        .or_else(|| {
+            arr.iter().find(|c| {
+                c.get("class")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|cls| cls.eq_ignore_ascii_case(crate::APP_ID))
+            })
+        })?;
 
     let address = client.get("address")?.as_str()?.to_owned();
+    if !is_valid_hypr_address(&address) {
+        return None;
+    }
     let was_floating = client
         .get("floating")
         .and_then(|v| v.as_bool())
@@ -308,8 +321,24 @@ fn show_controls(top: &gtk::Box, bottom: &gtk::Box, visible: bool) {
     let opacity = if visible { 1.0 } else { 0.0 };
     top.set_opacity(opacity);
     top.set_can_target(visible);
+    top.set_can_focus(visible);
     bottom.set_opacity(opacity);
     bottom.set_can_target(visible);
+    bottom.set_can_focus(visible);
+}
+
+fn set_status_msg(label: &gtk::Label, has_error: &Cell<bool>, text: &str, is_error: bool) {
+    label.set_text(text);
+    label.set_visible(!text.is_empty());
+    if is_error && !text.is_empty() {
+        label.remove_css_class("player-status-info");
+        label.add_css_class("error");
+        has_error.set(true);
+    } else {
+        label.remove_css_class("error");
+        label.add_css_class("player-status-info");
+        has_error.set(false);
+    }
 }
 
 fn quality_rank(quality: &str) -> u32 {
@@ -335,6 +364,11 @@ fn sync_pause_icon(surface: &MpvSurface, pause: &gtk::Button) {
     } else {
         "media-playback-pause-symbolic"
     });
+    pause.set_tooltip_text(Some(if paused {
+        "Воспроизвести (Space / K)"
+    } else {
+        "Пауза (Space / K)"
+    }));
 }
 
 fn sync_mute_icon(surface: &MpvSurface, mute: &gtk::Button) {
@@ -344,6 +378,11 @@ fn sync_mute_icon(surface: &MpvSurface, mute: &gtk::Button) {
     } else {
         "audio-volume-high-symbolic"
     });
+    mute.set_tooltip_text(Some(if muted {
+        "Включить звук (M)"
+    } else {
+        "Выключить звук (M)"
+    }));
 }
 
 fn toggle_fullscreen_window(overlay: &gtk::Overlay, fullscreen: &gtk::Button) {
@@ -351,9 +390,11 @@ fn toggle_fullscreen_window(overlay: &gtk::Overlay, fullscreen: &gtk::Button) {
         if window.is_fullscreen() {
             window.unfullscreen();
             fullscreen.set_icon_name("view-fullscreen-symbolic");
+            fullscreen.set_tooltip_text(Some("Во весь экран (F)"));
         } else {
             window.fullscreen();
             fullscreen.set_icon_name("view-restore-symbolic");
+            fullscreen.set_tooltip_text(Some("Выйти из полноэкранного режима (F)"));
         }
     }
 }
@@ -363,6 +404,8 @@ fn toggle_fullscreen_window(overlay: &gtk::Overlay, fullscreen: &gtk::Button) {
 fn apply_streams(
     parsed: ParsedVideo,
     title_text: &str,
+    is_local: bool,
+    is_local_cell: &Cell<bool>,
     quality: &gtk::DropDown,
     updating_quality: &Rc<Cell<bool>>,
     streams_store: &Rc<RefCell<Vec<Stream>>>,
@@ -372,6 +415,7 @@ fn apply_streams(
     pause: &gtk::Button,
 ) {
     title.set_text(title_text);
+    is_local_cell.set(is_local);
     let best = parsed
         .streams
         .iter()
@@ -401,9 +445,11 @@ fn apply_streams(
                 cookie: parsed.cookie,
                 referer: parsed.referer,
                 start_seconds: None,
+                is_local,
             },
         );
         pause.set_icon_name("media-playback-pause-symbolic");
+        pause.set_tooltip_text(Some("Пауза (Space / K)"));
     }
 }
 
@@ -437,6 +483,9 @@ pub struct PlayerPage {
     last_seek: Rc<Cell<Instant>>,
     title: gtk::Label,
     status: gtk::Label,
+    has_error: Rc<Cell<bool>>,
+    is_local_media: Rc<Cell<bool>>,
+    open_token: Rc<Cell<u64>>,
     dev_hud: gtk::Label,
     dev_overlay: Rc<Cell<bool>>,
     top_bar: gtk::Box,
@@ -465,25 +514,32 @@ impl PlayerPage {
         let updating_episodes = Rc::new(Cell::new(false));
         let episode_gen = Rc::new(Cell::new(0u64));
         let updating_volume = Rc::new(Cell::new(false));
+        let has_error = Rc::new(Cell::new(false));
+        let is_local_media = Rc::new(Cell::new(false));
+        let open_token = Rc::new(Cell::new(0u64));
 
         let title = gtk::Label::new(Some("Ничего не воспроизводится"));
         title.add_css_class("title-3");
         title.set_xalign(0.0);
-        title.set_wrap(true);
+        title.set_lines(1);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title.set_hexpand(true);
 
         // Выбор серии прямо в плеере.
         let episode_dropdown = gtk::DropDown::from_strings(&["Серия"]);
+        episode_dropdown.set_tooltip_text(Some("Выбор серии"));
         episode_dropdown.set_sensitive(false);
 
         // Качество (с сохранением текущей позиции и сетевых заголовков).
         let quality = gtk::DropDown::from_strings(&["Качество"]);
+        quality.set_tooltip_text(Some("Качество видео"));
         quality.set_sensitive(false);
         quality.connect_selected_notify({
             let surface = surface.clone();
             let streams = streams.clone();
             let http_headers = http_headers.clone();
             let updating = updating_quality.clone();
+            let is_local_media = is_local_media.clone();
             move |dropdown| {
                 if updating.get() {
                     return;
@@ -497,6 +553,7 @@ impl PlayerPage {
                             cookie,
                             referer,
                             start_seconds,
+                            is_local: is_local_media.get(),
                         },
                     );
                 }
@@ -510,12 +567,28 @@ impl PlayerPage {
         let time = gtk::Label::new(Some("00:00:00 / 00:00:00"));
         time.add_css_class("player-time-pill");
         let last_seek = Rc::new(Cell::new(Instant::now() - Duration::from_secs(10)));
+        let last_paused: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+        let last_duration: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
+        let last_time_text: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
         seek.connect_change_value({
             let surface = surface.clone();
             let last_seek = last_seek.clone();
+            let last_duration = last_duration.clone();
+            let time = time.clone();
             move |_, _, value| {
-                last_seek.set(Instant::now());
-                surface.seek(value);
+                let dur = last_duration.get().max(0.0);
+                let clamped = if dur > 0.0 {
+                    value.clamp(0.0, dur)
+                } else {
+                    value.max(0.0)
+                };
+                if last_seek.get().elapsed() >= Duration::from_millis(60) {
+                    last_seek.set(Instant::now());
+                    surface.seek(clamped);
+                }
+                if dur > 0.0 {
+                    time.set_text(&format!("{} / {}", format_time(clamped), format_time(dur)));
+                }
                 glib::Propagation::Proceed
             }
         });
@@ -606,7 +679,8 @@ impl PlayerPage {
         let status = gtk::Label::new(None);
         status.set_wrap(true);
         status.set_xalign(0.0);
-        status.add_css_class("error");
+        status.set_visible(false);
+        status.add_css_class("player-status-info");
 
         // Апскейлинг аниме на GPU AMD в реальном времени (Выкл / 1080p / 2K / 4K).
         let upscale_labels: Vec<&str> = UpscaleMode::ALL
@@ -620,6 +694,7 @@ impl PlayerPage {
             let state = state.clone();
             let surface = surface.clone();
             let status = status.clone();
+            let has_error = has_error.clone();
             let updating = updating_upscale.clone();
             move |dropdown| {
                 if updating.get() {
@@ -631,15 +706,17 @@ impl PlayerPage {
                 match surface.set_upscale(mode) {
                     Ok(()) => {
                         if mode == UpscaleMode::Off {
-                            status.set_text("");
+                            set_status_msg(&status, &has_error, "", false);
                         } else {
-                            status.set_text(&format!(
-                                "Апскейлинг AMD: {} (FSR + CAS)",
-                                mode.label()
-                            ));
+                            set_status_msg(
+                                &status,
+                                &has_error,
+                                &format!("Апскейлинг AMD: {} (FSR + CAS)", mode.label()),
+                                false,
+                            );
                         }
                     }
-                    Err(error) => status.set_text(&error),
+                    Err(error) => set_status_msg(&status, &has_error, &error, true),
                 }
             }
         });
@@ -654,6 +731,7 @@ impl PlayerPage {
         top_bar.append(&close);
         top_bar.set_opacity(0.0);
         top_bar.set_can_target(false);
+        top_bar.set_can_focus(false);
 
         let seek_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         seek_row.append(&seek);
@@ -677,22 +755,6 @@ impl PlayerPage {
         bottom_row.append(&fullscreen);
         bottom_row.append(&close_pip);
 
-        if let Some(display) = gtk::gdk::Display::default() {
-            let provider = gtk::CssProvider::new();
-            provider.load_from_string(
-                ".player-overlay popover.background, \
-                 .player-overlay popover > contents, \
-                 .player-overlay popover > arrow { \
-                    box-shadow: none; \
-                    filter: none; \
-                }",
-            );
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
         let bottom_bar = gtk::Box::new(gtk::Orientation::Vertical, 8);
         bottom_bar.add_css_class("player-bottom-bar");
         bottom_bar.set_valign(gtk::Align::End);
@@ -701,6 +763,7 @@ impl PlayerPage {
         bottom_bar.append(&status);
         bottom_bar.set_opacity(0.0);
         bottom_bar.set_can_target(false);
+        bottom_bar.set_can_focus(false);
 
         let dev_overlay = Rc::new(Cell::new(state.dev_overlay()));
         let dev_hud = gtk::Label::new(None);
@@ -748,6 +811,8 @@ impl PlayerPage {
             let http_headers = http_headers.clone();
             let title = title.clone();
             let status = status.clone();
+            let has_error = has_error.clone();
+            let is_local_media = is_local_media.clone();
             let current = current.clone();
             let pause = pause.clone();
             let prev_ep = prev_ep.clone();
@@ -771,18 +836,24 @@ impl PlayerPage {
                     source_id: episode.source_id,
                     position: episode.position,
                 });
-                status.set_text(if local_file.is_some() {
-                    "Открытие локальной серии…"
-                } else {
-                    "Загрузка серии…"
-                });
+                let is_local = local_file.is_some();
+                set_status_msg(
+                    &status,
+                    &has_error,
+                    if is_local {
+                        "Открытие локальной серии…"
+                    } else {
+                        "Загрузка серии…"
+                    },
+                    false,
+                );
                 let client = state.client();
                 let episode_for_resolve = episode.clone();
                 let (sender, receiver) = async_channel::bounded(1);
                 runtime::spawn(async move {
                     let result = if let Some(path) = local_file {
                         let text = if episode_for_resolve.name.trim().is_empty() {
-                            format!("Эпизод {}", episode_for_resolve.position)
+                            format!("Серия {}", episode_for_resolve.position)
                         } else {
                             episode_for_resolve.name.clone()
                         };
@@ -815,6 +886,8 @@ impl PlayerPage {
                     let http_headers = http_headers.clone();
                     let title = title.clone();
                     let status = status.clone();
+                    let has_error = has_error.clone();
+                    let is_local_media = is_local_media.clone();
                     let current = current.clone();
                     let pause = pause.clone();
                     let is_open = is_open.clone();
@@ -831,12 +904,14 @@ impl PlayerPage {
                                     return;
                                 }
                                 if parsed.streams.is_empty() {
-                                    status.set_text("Нет видеоссылок");
+                                    set_status_msg(&status, &has_error, "Нет видеоссылок", true);
                                     return;
                                 }
                                 apply_streams(
                                     *parsed,
                                     &text,
+                                    is_local,
+                                    &is_local_media,
                                     &quality,
                                     &updating_quality,
                                     &streams,
@@ -856,18 +931,26 @@ impl PlayerPage {
                                             .await;
                                     });
                                 }
-                                status.set_text("");
+                                set_status_msg(&status, &has_error, "", false);
                             }
                             Ok((_, Ok(Resolved::External { url }))) => {
-                                if episode_gen.get() != current_gen {
+                                if !is_open.get() || episode_gen.get() != current_gen {
                                     return;
                                 }
-                                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-                                status.set_text("Открыто в браузере");
+                                surface.stop();
+                                match style::open_http_url(&url) {
+                                    Ok(()) => set_status_msg(
+                                        &status,
+                                        &has_error,
+                                        "Открыто в браузере",
+                                        false,
+                                    ),
+                                    Err(err) => set_status_msg(&status, &has_error, &err, true),
+                                }
                             }
                             Ok((_, Err(message))) => {
-                                if episode_gen.get() == current_gen {
-                                    status.set_text(&message);
+                                if is_open.get() && episode_gen.get() == current_gen {
+                                    set_status_msg(&status, &has_error, &message, true);
                                 }
                             }
                             Err(_) => {}
@@ -905,7 +988,7 @@ impl PlayerPage {
         let controls_visible = Rc::new(Cell::new(false));
         let last_pointer: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
         let last_hidden: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
-        let schedule_hide_slot: CloseSlot = Rc::new(RefCell::new(None));
+        let schedule_hide_slot: WeakCloseSlot = Rc::new(RefCell::new(None));
         let schedule_hide: Rc<dyn Fn()> = Rc::new({
             let top_bar = top_bar.clone();
             let bottom_bar = bottom_bar.clone();
@@ -915,6 +998,7 @@ impl PlayerPage {
             let overlay = overlay.clone();
             let blank_cursor = blank_cursor.clone();
             let schedule_hide_slot = schedule_hide_slot.clone();
+            let has_error = has_error.clone();
             move || {
                 if let Some(source) = hide_source.borrow_mut().take() {
                     source.remove();
@@ -927,10 +1011,18 @@ impl PlayerPage {
                 let overlay = overlay.clone();
                 let blank_cursor = blank_cursor.clone();
                 let schedule_hide_slot = schedule_hide_slot.clone();
+                let has_error = has_error.clone();
                 let source = glib::timeout_add_local_once(Duration::from_secs(2), move || {
                     hide_source_for_timeout.borrow_mut().take();
-                    if has_open_popover(&top_bar) || has_open_popover(&bottom_bar) {
-                        if let Some(reschedule) = schedule_hide_slot.borrow().as_ref() {
+                    if has_error.get()
+                        || has_open_popover(&top_bar)
+                        || has_open_popover(&bottom_bar)
+                    {
+                        if let Some(reschedule) = schedule_hide_slot
+                            .borrow()
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                        {
                             reschedule();
                         }
                         return;
@@ -945,7 +1037,7 @@ impl PlayerPage {
                 *hide_source.borrow_mut() = Some(source);
             }
         });
-        *schedule_hide_slot.borrow_mut() = Some(schedule_hide.clone());
+        *schedule_hide_slot.borrow_mut() = Some(Rc::downgrade(&schedule_hide));
 
         let reveal_on_pointer = {
             let top_bar = top_bar.clone();
@@ -1086,9 +1178,11 @@ impl PlayerPage {
         // Режим «Картинка в картинке» (PiP): компактный оверлей + плавающее закреплённое окно.
         let is_pip = Rc::new(Cell::new(false));
         let pip_restore: Rc<RefCell<PipRestore>> = Rc::new(RefCell::new(PipRestore::default()));
+        let pip_gen = Rc::new(Cell::new(0u64));
         let set_pip_fn: PipFn = Rc::new({
             let is_pip = is_pip.clone();
             let pip_restore = pip_restore.clone();
+            let pip_gen = pip_gen.clone();
             let overlay = overlay.clone();
             let top_bar = top_bar.clone();
             let bottom_bar = bottom_bar.clone();
@@ -1102,13 +1196,15 @@ impl PlayerPage {
             let pip = pip.clone();
             let fullscreen = fullscreen.clone();
             let close_pip = close_pip.clone();
-            move |enable: bool, on_done: Option<Box<dyn FnOnce()>>| {
+            move |enable: bool, on_done: PipDone| {
                 if is_pip.get() == enable {
                     if let Some(cb) = on_done {
                         cb();
                     }
                     return;
                 }
+                let gen = pip_gen.get().wrapping_add(1);
+                pip_gen.set(gen);
                 is_pip.set(enable);
 
                 top_bar.set_visible(!enable);
@@ -1140,9 +1236,11 @@ impl PlayerPage {
                             was_fullscreen = true;
                             window.unfullscreen();
                             fullscreen.set_icon_name("view-fullscreen-symbolic");
+                            fullscreen.set_tooltip_text(Some("Во весь экран (F)"));
+                        } else {
+                            let (w, h) = (window.width().max(800), window.height().max(540));
+                            pip_restore.borrow_mut().prev_default_size = (w, h);
                         }
-                        let (w, h) = (window.width().max(800), window.height().max(540));
-                        pip_restore.borrow_mut().prev_default_size = (w, h);
                         window.set_default_size(PIP_WIDTH, PIP_HEIGHT);
                     } else {
                         let (w, h) = pip_restore.borrow().prev_default_size;
@@ -1155,8 +1253,9 @@ impl PlayerPage {
                 if enable {
                     let pip_restore = pip_restore.clone();
                     let is_pip_check = is_pip.clone();
+                    let pip_gen_check = pip_gen.clone();
                     let run_hypr = move || {
-                        if !is_pip_check.get() {
+                        if !is_pip_check.get() || pip_gen_check.get() != gen {
                             return;
                         }
                         let (tx, rx) = async_channel::bounded(1);
@@ -1165,8 +1264,11 @@ impl PlayerPage {
                         });
                         glib::spawn_future_local(async move {
                             if let Ok(Some(info)) = rx.recv().await {
-                                if is_pip_check.get() {
-                                    pip_restore.borrow_mut().hypr = Some(info);
+                                if is_pip_check.get() && pip_gen_check.get() == gen {
+                                    let mut restore = pip_restore.borrow_mut();
+                                    if restore.hypr.is_none() {
+                                        restore.hypr = Some(info);
+                                    }
                                 } else {
                                     std::thread::spawn(move || hypr_exit_pip(info));
                                 }
@@ -1209,15 +1311,19 @@ impl PlayerPage {
             let overlay = overlay.clone();
             let fullscreen = fullscreen.clone();
             let is_pip = is_pip.clone();
+            let is_open = is_open.clone();
             let set_pip_fn = set_pip_fn.clone();
             move |_| {
                 if is_pip.get() {
                     let overlay = overlay.clone();
                     let fullscreen = fullscreen.clone();
+                    let is_open = is_open.clone();
                     set_pip_fn(
                         false,
                         Some(Box::new(move || {
-                            toggle_fullscreen_window(&overlay, &fullscreen);
+                            if is_open.get() {
+                                toggle_fullscreen_window(&overlay, &fullscreen);
+                            }
                         })),
                     );
                 } else {
@@ -1241,12 +1347,20 @@ impl PlayerPage {
             let is_pip = is_pip.clone();
             let set_pip_fn = set_pip_fn.clone();
             let episode_gen = episode_gen.clone();
+            let open_token = open_token.clone();
             let last_pointer = last_pointer.clone();
+            let last_paused = last_paused.clone();
+            let last_duration = last_duration.clone();
+            let last_time_text = last_time_text.clone();
+            let has_error = has_error.clone();
+            let status = status.clone();
             let hide_source = hide_source.clone();
             let on_closed = on_closed.clone();
             move || {
                 episode_gen.set(episode_gen.get().wrapping_add(1));
+                open_token.set(open_token.get().wrapping_add(1));
                 is_open.set(false);
+                set_status_msg(&status, &has_error, "", false);
                 if is_pip.get() {
                     set_pip_fn(false, None);
                 }
@@ -1255,15 +1369,21 @@ impl PlayerPage {
                 }
                 controls_visible.set(false);
                 last_pointer.set(None);
+                last_paused.set(None);
+                last_duration.set(0.0);
+                last_time_text.borrow_mut().clear();
                 show_controls(&top_bar, &bottom_bar, false);
                 surface.stop();
+                seek.set_range(0.0, 1.0);
                 seek.set_value(0.0);
                 time.set_text("00:00:00 / 00:00:00");
                 overlay.set_cursor(None);
                 if let Some(window) = overlay.root().and_downcast::<gtk::Window>() {
+                    window.set_title(Some("AnixArt"));
                     if window.is_fullscreen() {
                         window.unfullscreen();
                         fullscreen.set_icon_name("view-fullscreen-symbolic");
+                        fullscreen.set_tooltip_text(Some("Во весь экран (F)"));
                     }
                 }
                 if let Some(cb) = on_closed.borrow().as_ref() {
@@ -1281,10 +1401,7 @@ impl PlayerPage {
         });
 
         // Обновление прогресса раз в секунду, только пока плеер открыт и значения реально меняются.
-        let last_paused: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
-        let last_duration: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
-        let last_time_text: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-        glib::timeout_add_seconds_local(1, {
+        let tick_source = Rc::new(RefCell::new(Some(glib::timeout_add_seconds_local(1, {
             let is_open = is_open.clone();
             let surface = surface.clone();
             let seek = seek.clone();
@@ -1328,17 +1445,41 @@ impl PlayerPage {
                 }
                 glib::ControlFlow::Continue
             }
+        }))));
+
+        overlay.connect_destroy({
+            let tick_source = tick_source.clone();
+            let hide_source = hide_source.clone();
+            move |_| {
+                if let Some(src) = tick_source.borrow_mut().take() {
+                    src.remove();
+                }
+                if let Some(src) = hide_source.borrow_mut().take() {
+                    src.remove();
+                }
+            }
         });
 
         mark.connect_clicked({
             let state = state.clone();
             let current = current.clone();
             let status = status.clone();
-            move |_| {
+            let has_error = has_error.clone();
+            move |btn| {
+                if !state.is_authed() {
+                    set_status_msg(
+                        &status,
+                        &has_error,
+                        "Выполните вход, чтобы отмечать серии",
+                        true,
+                    );
+                    return;
+                }
                 let Some((release_id, source_id, position)) = *current.borrow() else {
-                    status.set_text("Нет активного эпизода");
+                    set_status_msg(&status, &has_error, "Нет активного эпизода", false);
                     return;
                 };
+                btn.set_sensitive(false);
                 let client = state.client();
                 let (sender, receiver) = async_channel::bounded(1);
                 runtime::spawn(async move {
@@ -1361,12 +1502,19 @@ impl PlayerPage {
                 });
                 glib::spawn_future_local({
                     let status = status.clone();
+                    let has_error = has_error.clone();
+                    let btn = btn.clone();
                     async move {
                         match receiver.recv().await {
-                            Ok(Ok(())) => status.set_text("Отмечено просмотренным"),
-                            Ok(Err(message)) => status.set_text(&message),
+                            Ok(Ok(())) => {
+                                set_status_msg(&status, &has_error, "Отмечено просмотренным", false)
+                            }
+                            Ok(Err(message)) => {
+                                set_status_msg(&status, &has_error, &message, true)
+                            }
                             Err(_) => {}
                         }
+                        btn.set_sensitive(true);
                     }
                 });
             }
@@ -1400,6 +1548,9 @@ impl PlayerPage {
             last_seek,
             title,
             status,
+            has_error,
+            is_local_media,
+            open_token,
             dev_hud,
             dev_overlay,
             top_bar,
@@ -1431,6 +1582,11 @@ impl PlayerPage {
         } else {
             "view-fullscreen-symbolic"
         });
+        self.fullscreen.set_tooltip_text(Some(if is_fullscreen {
+            "Выйти из полноэкранного режима (F)"
+        } else {
+            "Во весь экран (F)"
+        }));
     }
 
     /// Включает/выключает HUD статистики GPU и libmpv поверх видео.
@@ -1448,7 +1604,7 @@ impl PlayerPage {
         self.upscale_dropdown.set_selected(mode.as_index());
         self.updating_upscale.set(false);
         if let Err(error) = self.surface.set_upscale(mode) {
-            self.status.set_text(&error);
+            set_status_msg(&self.status, &self.has_error, &error, true);
         }
     }
 
@@ -1461,27 +1617,50 @@ impl PlayerPage {
         self.is_open.get()
     }
 
-    pub fn set_status(&self, text: &str) {
-        self.status.set_text(text);
+    pub fn is_token_current(&self, token: u64) -> bool {
+        self.is_open.get() && self.open_token.get() == token
     }
 
-    pub fn show(&self, title: &str) {
+    pub fn set_status(&self, text: &str) {
+        set_status_msg(&self.status, &self.has_error, text, false);
+    }
+
+    pub fn set_error(&self, text: &str) {
+        set_status_msg(&self.status, &self.has_error, text, true);
+        self.reveal_controls();
+    }
+
+    fn reveal_controls(&self) {
+        self.controls_visible.set(true);
+        self.root.set_cursor(None);
+        show_controls(&self.top_bar, &self.bottom_bar, true);
+        (self.schedule_hide)();
+    }
+
+    pub fn show(&self, title: &str) -> u64 {
+        let token = self.open_token.get().wrapping_add(1);
+        self.open_token.set(token);
         self.title.set_text(title);
-        self.status.set_text("");
+        set_status_msg(&self.status, &self.has_error, "", false);
+        if let Some(window) = self.root.root().and_downcast::<gtk::Window>() {
+            if title.trim().is_empty() {
+                window.set_title(Some("AnixArt"));
+            } else {
+                window.set_title(Some(&format!("{title} — AnixArt")));
+            }
+        }
         if self.dev_overlay.get() {
             self.dev_hud.set_visible(true);
             self.dev_hud.set_text(&self.surface.dev_stats_text());
         }
         self.is_open.set(true);
         self.last_pointer.set(None);
-        self.controls_visible.set(true);
-        self.root.set_cursor(None);
-        show_controls(&self.top_bar, &self.bottom_bar, true);
-        (self.schedule_hide)();
+        self.reveal_controls();
         if let Some(cb) = self.on_opened.borrow().as_ref() {
             cb();
         }
         self.root.grab_focus();
+        token
     }
 
     pub fn close(&self) {
@@ -1500,34 +1679,49 @@ impl PlayerPage {
     }
 
     /// Горячие клавиши активного плеера (работают и при русской раскладке).
-    pub fn handle_key(&self, key: gtk::gdk::Key) -> bool {
+    pub fn handle_key(&self, key: gtk::gdk::Key, modifier: gtk::gdk::ModifierType) -> bool {
         if !self.is_visible() {
+            return false;
+        }
+        let blocked_mods = gtk::gdk::ModifierType::CONTROL_MASK
+            | gtk::gdk::ModifierType::ALT_MASK
+            | gtk::gdk::ModifierType::SUPER_MASK
+            | gtk::gdk::ModifierType::META_MASK;
+        if modifier.intersects(blocked_mods) {
+            return false;
+        }
+        if has_open_popover(&self.top_bar) || has_open_popover(&self.bottom_bar) {
             return false;
         }
         match key {
             gtk::gdk::Key::space => {
                 self.surface.toggle_pause();
                 sync_pause_icon(&self.surface, &self.pause);
+                self.reveal_controls();
                 true
             }
             gtk::gdk::Key::Left => {
                 if let Some((position, duration)) = self.surface.position() {
                     self.seek_to((position - 10.0).max(0.0), duration);
                 }
+                self.reveal_controls();
                 true
             }
             gtk::gdk::Key::Right => {
                 if let Some((position, duration)) = self.surface.position() {
                     self.seek_to((position + 10.0).min(duration), duration);
                 }
+                self.reveal_controls();
                 true
             }
             gtk::gdk::Key::Up => {
                 self.adjust_volume(5.0);
+                self.reveal_controls();
                 true
             }
             gtk::gdk::Key::Down => {
                 self.adjust_volume(-5.0);
+                self.reveal_controls();
                 true
             }
             gtk::gdk::Key::Escape => {
@@ -1538,7 +1732,7 @@ impl PlayerPage {
                 if let Some(window) = self.root.root().and_downcast::<gtk::Window>() {
                     if window.is_fullscreen() {
                         window.unfullscreen();
-                        self.fullscreen.set_icon_name("view-fullscreen-symbolic");
+                        self.sync_fullscreen_icon(false);
                         return true;
                     }
                 }
@@ -1549,6 +1743,7 @@ impl PlayerPage {
                 Some('k' | 'K' | 'л' | 'Л') => {
                     self.surface.toggle_pause();
                     sync_pause_icon(&self.surface, &self.pause);
+                    self.reveal_controls();
                     true
                 }
                 Some('f' | 'F' | 'а' | 'А') => {
@@ -1562,6 +1757,7 @@ impl PlayerPage {
                 Some('m' | 'M' | 'ь' | 'Ь') => {
                     self.surface.toggle_mute();
                     sync_mute_icon(&self.surface, &self.mute);
+                    self.reveal_controls();
                     true
                 }
                 Some('i' | 'I' | 'ш' | 'Ш') => {
@@ -1585,6 +1781,20 @@ impl PlayerPage {
         self.updating_volume.set(false);
     }
 
+    /// Очищает список серий в плеере (например, при запуске одиночного локального файла).
+    pub fn clear_playlist(&self) {
+        self.episode_gen.set(self.episode_gen.get().wrapping_add(1));
+        self.release_id.set(0);
+        self.updating_episodes.set(true);
+        self.episode_dropdown
+            .set_model(Some(&gtk::StringList::new(&["Серия"])));
+        self.episode_dropdown.set_sensitive(false);
+        self.updating_episodes.set(false);
+        self.prev_ep.set_sensitive(false);
+        self.next_ep.set_sensitive(false);
+        self.episodes.borrow_mut().clear();
+    }
+
     /// Список серий для выбора внутри плеера.
     pub fn set_playlist(&self, release_id: i64, list: Vec<Episode>, index: usize) {
         self.episode_gen.set(self.episode_gen.get().wrapping_add(1));
@@ -1593,8 +1803,9 @@ impl PlayerPage {
             .iter()
             .map(|episode| {
                 let name = episode.name.trim();
-                // Не дублируем номер, если он уже есть в названии («2 серия»).
-                if name.starts_with(&episode.position.to_string()) {
+                if name.is_empty() {
+                    format!("Серия {}", episode.position)
+                } else if name.starts_with(&episode.position.to_string()) {
                     name.to_owned()
                 } else {
                     format!("{}. {name}", episode.position)
@@ -1603,18 +1814,35 @@ impl PlayerPage {
             .collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let selected = index.min(list.len().saturating_sub(1)) as u32;
+        *self.episodes.borrow_mut() = list;
         self.updating_episodes.set(true);
         self.episode_dropdown
             .set_model(Some(&gtk::StringList::new(&refs)));
         self.episode_dropdown.set_sensitive(!names.is_empty());
         self.episode_dropdown.set_selected(selected);
         self.updating_episodes.set(false);
-        sync_nav_buttons(&list, selected, &self.prev_ep, &self.next_ep);
-        *self.episodes.borrow_mut() = list;
+        sync_nav_buttons(&self.episodes.borrow(), selected, &self.prev_ep, &self.next_ep);
     }
 
-    /// Запускает поток и заполняет выбор качества.
+    /// Запускает локальный скачанный видеофайл.
+    pub fn play_local(&self, path: PathBuf, title: &str, episode: EpisodeRef) {
+        let parsed = ParsedVideo {
+            streams: vec![Stream {
+                quality: "Локальный".to_owned(),
+                url: path.to_string_lossy().into_owned(),
+            }],
+            cookie: None,
+            referer: None,
+        };
+        self.play_inner(parsed, title, episode, true);
+    }
+
+    /// Запускает сетевой поток и заполняет выбор качества.
     pub fn play(&self, parsed: ParsedVideo, title: &str, episode: EpisodeRef) {
+        self.play_inner(parsed, title, episode, false);
+    }
+
+    fn play_inner(&self, parsed: ParsedVideo, title: &str, episode: EpisodeRef, is_local: bool) {
         self.episode_gen.set(self.episode_gen.get().wrapping_add(1));
         self.show(title);
         *self.current.borrow_mut() = episode;
@@ -1631,6 +1859,8 @@ impl PlayerPage {
         apply_streams(
             parsed,
             title,
+            is_local,
+            &self.is_local_media,
             &self.quality,
             &self.updating_quality,
             &self.streams,

@@ -38,6 +38,8 @@ pub struct Channel {
     pub is_article_suggestion_enabled: bool,
     #[serde(rename = "subscriber_count")]
     pub subscriber_count: Option<i64>,
+    #[serde(default, deserialize_with = "de_default")]
+    pub permission: i32,
 }
 
 /// Ответ `GET channel/{id}`.

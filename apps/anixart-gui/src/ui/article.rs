@@ -111,13 +111,28 @@ fn render_payload(container: &gtk::Box, article: &Article) {
                 }
             }
             ArticleData::Embed(data) => {
-                if !data.url.is_empty() {
-                    let label = if data.title.is_empty() {
-                        data.url.clone()
-                    } else {
-                        style::clean_html(&data.title)
-                    };
-                    container.append(&gtk::LinkButton::with_label(&data.url, &label));
+                if let Ok(parsed) = url::Url::parse(data.url.trim()) {
+                    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                        let safe_url = parsed.to_string();
+                        let label_text = if data.title.trim().is_empty() {
+                            safe_url.clone()
+                        } else {
+                            style::clean_html(&data.title)
+                        };
+                        let label = gtk::Label::new(Some(&label_text));
+                        label.set_xalign(0.0);
+                        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        let btn = gtk::Button::new();
+                        btn.add_css_class("flat");
+                        btn.add_css_class("accent");
+                        btn.set_halign(gtk::Align::Start);
+                        btn.set_tooltip_text(Some(&safe_url));
+                        btn.set_child(Some(&label));
+                        btn.connect_clicked(move |_| {
+                            let _ = style::open_http_url(&safe_url);
+                        });
+                        container.append(&btn);
+                    }
                 }
             }
             ArticleData::Unsupported => {}
@@ -135,6 +150,12 @@ pub fn page(state: &AppState, id: i64) -> adw::NavigationPage {
     meta.add_css_class("dim-label");
     meta.set_xalign(0.0);
 
+    let error_label = gtk::Label::new(None);
+    error_label.add_css_class("error");
+    error_label.set_xalign(0.0);
+    error_label.set_wrap(true);
+    error_label.set_visible(false);
+
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     content.set_margin_top(16);
     content.set_margin_bottom(16);
@@ -142,6 +163,7 @@ pub fn page(state: &AppState, id: i64) -> adw::NavigationPage {
     content.set_margin_end(16);
     content.append(&heading);
     content.append(&meta);
+    content.append(&error_label);
 
     let page = super::style::detail_page("Статья", &content);
 
@@ -157,21 +179,30 @@ pub fn page(state: &AppState, id: i64) -> adw::NavigationPage {
         };
         let _ = sender.send(result).await;
     });
-    glib::spawn_future_local(async move {
-        match receiver.recv().await {
-            Ok(Ok(response)) => match response.article {
-                Some(article) => {
-                    heading.set_text(&article_title(&article));
-                    meta.set_text(&format!(
-                        "♥ {} · 💬 {}",
-                        article.vote_count, article.comment_count
-                    ));
-                    render_payload(&content, &article);
+    glib::spawn_future_local({
+        let page = page.clone();
+        async move {
+            match receiver.recv().await {
+                Ok(Ok(response)) => match response.article {
+                    Some(article) => {
+                        let title_text = article_title(&article);
+                        heading.set_text(&title_text);
+                        page.set_title(&title_text);
+                        meta.set_text(&format!(
+                            "♥ {} · 💬 {}",
+                            article.vote_count, article.comment_count
+                        ));
+                        render_payload(&content, &article);
+                    }
+                    None => heading.set_text("Статья недоступна"),
+                },
+                Ok(Err(message)) => {
+                    heading.set_text("Не удалось загрузить статью");
+                    error_label.set_text(&message);
+                    error_label.set_visible(true);
                 }
-                None => heading.set_text("Статья недоступна"),
-            },
-            Ok(Err(message)) => heading.set_text(&message),
-            Err(_) => {}
+                Err(_) => heading.set_text("Загрузка отменена"),
+            }
         }
     });
 

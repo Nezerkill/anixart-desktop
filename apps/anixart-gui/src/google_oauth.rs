@@ -4,18 +4,31 @@
 //! `http://127.0.0.1:<port>`). Идентификатор задаётся через
 //! `ANIXART_GOOGLE_CLIENT_ID` (и, при необходимости, `ANIXART_GOOGLE_CLIENT_SECRET`).
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GoogleConfig {
     pub client_id: String,
     pub client_secret: Option<String>,
+}
+
+impl fmt::Debug for GoogleConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleConfig")
+            .field("client_id", &self.client_id)
+            .field("has_secret", &self.client_secret.is_some())
+            .finish()
+    }
 }
 
 /// Конфигурация из переменных окружения, если она задана.
@@ -91,36 +104,113 @@ pub fn parse_callback(request_line: &str) -> Option<Callback> {
     Some(callback)
 }
 
-/// Ждёт один callback на loopback-сокете и возвращает `code`.
-pub fn accept_callback(listener: TcpListener, expected_state: &str) -> Result<String, String> {
-    let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
-    let line = {
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
-        line
-    };
-    let callback = parse_callback(&line).ok_or("некорректный ответ OAuth")?;
+fn request_path(request_line: &str) -> Option<&str> {
+    let target = request_line.split_whitespace().nth(1)?;
+    Some(target.split('?').next().unwrap_or(target))
+}
 
-    let body = "<html><head><meta charset=\"utf-8\"><title>AnixArt</title></head><body style=\"font-family:sans-serif;text-align:center;padding-top:3em\"><h2>AnixArt</h2><p>Вход через Google завершён. Вкладку можно закрыть.</p></body></html>";
+async fn write_html_response(stream: &mut tokio::net::TcpStream, status: &str, message: &str) {
+    let body = format!(
+        "<html><head><meta charset=\"utf-8\"><title>AnixArt</title></head><body style=\"font-family:sans-serif;text-align:center;padding-top:3em\"><h2>AnixArt</h2><p>{message}</p></body></html>"
+    );
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
-    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
 
-    if let Some(error) = callback.error {
-        return Err(format!("Google OAuth: {error}"));
+/// Асинхронно ждёт OAuth callback на loopback-сокете с общим таймаутом и поддержкой отмены.
+/// Пропускает `/favicon.ico` и пустые preconnect-соединения браузера, валидирует `state` до ответа.
+pub async fn accept_callback_async(
+    listener: TcpListener,
+    expected_state: &str,
+    cancel: Arc<Notify>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("Google OAuth: время ожидания входа истекло".to_owned());
+        }
+        let remaining = deadline - now;
+        let accepted = tokio::select! {
+            _ = cancel.notified() => return Err("Google OAuth: вход отменён".to_owned()),
+            res = tokio::time::timeout(remaining, listener.accept()) => match res {
+                Ok(Ok((stream, _))) => stream,
+                Ok(Err(err)) => return Err(format!("Google OAuth: {err}")),
+                Err(_) => return Err("Google OAuth: время ожидания входа истекло".to_owned()),
+            }
+        };
+
+        let mut stream = accepted;
+        let mut line = String::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut reader = BufReader::new(&mut stream).take(8192);
+            reader.read_line(&mut line).await
+        })
+        .await;
+
+        let Ok(Ok(n)) = read_res else {
+            continue;
+        };
+        if n == 0 || line.trim().is_empty() {
+            // Спекулятивное preconnect-соединение браузера без HTTP-запроса.
+            continue;
+        }
+        if matches!(request_path(&line), Some("/favicon.ico")) {
+            let _ = stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+
+        let Some(callback) = parse_callback(&line) else {
+            write_html_response(&mut stream, "400 Bad Request", "Некорректный ответ OAuth.").await;
+            continue;
+        };
+
+        if callback.state.as_deref() != Some(expected_state) {
+            write_html_response(
+                &mut stream,
+                "400 Bad Request",
+                "Ошибка безопасности (state не совпадает). Попробуйте снова.",
+            )
+            .await;
+            continue;
+        }
+
+        if let Some(error) = callback.error {
+            write_html_response(
+                &mut stream,
+                "400 Bad Request",
+                "Вход через Google отменён или завершился ошибкой. Вкладку можно закрыть.",
+            )
+            .await;
+            return Err(format!("Google OAuth: {error}"));
+        }
+
+        if let Some(code) = callback.code {
+            write_html_response(
+                &mut stream,
+                "200 OK",
+                "Вход через Google завершён. Вкладку можно закрыть.",
+            )
+            .await;
+            return Ok(code);
+        }
+
+        write_html_response(
+            &mut stream,
+            "400 Bad Request",
+            "В ответе Google отсутствует код авторизации.",
+        )
+        .await;
+        return Err("Google OAuth: нет code в ответе".to_owned());
     }
-    if callback.state.as_deref() != Some(expected_state) {
-        return Err("Google OAuth: state не совпадает".to_owned());
-    }
-    callback
-        .code
-        .ok_or_else(|| "Google OAuth: нет code в ответе".to_owned())
 }
 
 /// Меняет authorization code на `id_token`.
@@ -146,11 +236,23 @@ pub async fn exchange_code(
         .form(&form)
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     let status = response.status();
-    let text = response.text().await.map_err(|error| error.to_string())?;
+    let text = response
+        .text()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
     if !status.is_success() {
-        return Err(format!("Google token: HTTP {status}: {text}"));
+        let reason = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("error_description")
+                    .or_else(|| v.get("error"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| status.to_string());
+        return Err(format!("Google token: HTTP {status} ({reason})"));
     }
     parse_id_token(&text).ok_or_else(|| "в ответе Google нет id_token".to_owned())
 }

@@ -12,6 +12,6 @@ pkgs.mkShell {
     gtk4
     libadwaita
     mpv
-    sqlite
+    ffmpeg-headless
   ];
 }

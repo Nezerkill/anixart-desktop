@@ -2,12 +2,12 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::http::Http;
-use crate::{ParsedVideo, ParserError, Stream};
+use crate::{normalize_url, ParsedVideo, ParserError, Stream};
 
 /// id видео из ссылки `.../embed/<id>...`.
 #[must_use]
 pub fn video_id(url: &str) -> Option<String> {
-    let regex = Regex::new(r"embed/([0-9]*)").expect("валидная регулярка");
+    let regex = Regex::new(r"embed/([0-9]+)").expect("валидная регулярка");
     regex.captures(url).map(|captures| captures[1].to_owned())
 }
 
@@ -22,7 +22,14 @@ pub fn extract_streams(value: &Value) -> Vec<Stream> {
         .unwrap_or_default()
     {
         let key = video.get("key").and_then(Value::as_str).unwrap_or_default();
-        let url = video.get("url").and_then(Value::as_str).unwrap_or_default();
+        let raw_url = video
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if raw_url.is_empty() {
+            continue;
+        }
         let quality = if key.contains("1080") {
             Some("1080p")
         } else if key.contains("720") {
@@ -37,7 +44,7 @@ pub fn extract_streams(value: &Value) -> Vec<Stream> {
         if let Some(quality) = quality {
             streams.push(Stream {
                 quality: quality.to_owned(),
-                url: format!("https:{url}"),
+                url: normalize_url(raw_url),
             });
         }
     }

@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use adw::prelude::*;
 use anixart_api::store::{default_token_path, FileTokenStore, TokenStore};
 use libadwaita as adw;
@@ -14,7 +17,21 @@ mod theme;
 mod ui;
 mod upscale;
 
+pub const APP_ID: &str = "com.swiftsoft.anixartd";
+
+extern "C" {
+    fn gtk_disable_setlocale();
+}
+
 fn main() -> glib::ExitCode {
+    // Выставляем системную локаль с LC_NUMERIC=C ДО инициализации GTK и запуска любых потоков:
+    // libmpv требует LC_NUMERIC=C, а вызов setlocale() после старта рабочих потоков небезопасен.
+    unsafe {
+        gtk_disable_setlocale();
+        libc::setlocale(libc::LC_ALL, c"".as_ptr());
+        libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
+    }
+
     // GTK 4.16+ на AMD/Wayland по умолчанию выбирает GSK_RENDERER=vulkan (RADV),
     // из-за чего GtkGLArea + libmpv (radeonsi OpenGL) мерцает при междрайверном обмене FBO.
     // Принудительный OpenGL-рендерер GSK (если пользователь не задал свой) держит UI и видео
@@ -24,17 +41,32 @@ fn main() -> glib::ExitCode {
     }
 
     let app = adw::Application::builder()
-        .application_id("com.swiftsoft.anixartd.desktop")
+        .application_id(APP_ID)
         .build();
-    app.connect_activate(build_ui);
+    let active_downloads: Rc<RefCell<Option<downloads::DownloadManager>>> =
+        Rc::new(RefCell::new(None));
+    app.connect_activate({
+        let active_downloads = active_downloads.clone();
+        move |app| build_ui(app, &active_downloads)
+    });
+    app.connect_shutdown(move |_| {
+        if let Some(dm) = active_downloads.borrow().as_ref() {
+            dm.cancel_all();
+        }
+    });
     app.run()
 }
 
-fn build_ui(app: &adw::Application) {
+fn build_ui(
+    app: &adw::Application,
+    active_downloads: &Rc<RefCell<Option<downloads::DownloadManager>>>,
+) {
     if let Some(window) = app.active_window() {
         window.present();
         return;
     }
+
+    gtk::Window::set_default_icon_name(APP_ID);
 
     let saved_theme = config::load_theme()
         .as_deref()
@@ -65,9 +97,13 @@ fn build_ui(app: &adw::Application) {
         state.set_download_quality(downloads::DownloadQuality::from_key(&quality));
     }
     state.downloads().load_saved();
-    let store = FileTokenStore::new(
-        default_token_path().unwrap_or_else(|| std::path::PathBuf::from("anixart-token")),
-    );
+    *active_downloads.borrow_mut() = Some(state.downloads());
+    images::prune_cache_async();
+
+    let token_path = default_token_path().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("anixart-token-{}", unsafe { libc::getuid() }))
+    });
+    let store = FileTokenStore::new(token_path);
     if let Ok(Some(token)) = store.load() {
         state.set_token(Some(token));
     }

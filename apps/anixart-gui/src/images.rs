@@ -1,16 +1,18 @@
 use gtk::prelude::*;
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+use sha2::{Digest, Sha256};
 
 use crate::runtime;
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 6;
 const MAX_FULL_IMAGE_DIM: u32 = 1440;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -102,15 +104,20 @@ fn rgba_texture(decoded: DecodedRgba) -> gtk::gdk::MemoryTexture {
     )
 }
 
-/// Стабильное имя файла кеша для URL.
+/// Стабильное детерминированное имя файла кеша для URL (SHA-256).
 #[must_use]
 pub fn cache_file_name(url: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    url.hash(&mut hasher);
-    format!("{:016x}.img", hasher.finish())
+    let digest = Sha256::digest(url.as_bytes());
+    let mut hex = String::with_capacity(36);
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex.push_str(".img");
+    hex
 }
 
-fn cache_path(url: &str) -> Option<PathBuf> {
+fn cache_dir() -> Option<PathBuf> {
     let base = std::env::var("XDG_CACHE_HOME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -121,17 +128,77 @@ fn cache_path(url: &str) -> Option<PathBuf> {
                 .filter(|s| !s.is_empty())
                 .map(|home| PathBuf::from(home).join(".cache"))
         })?;
-    Some(
-        base.join("anixart")
-            .join("images")
-            .join(cache_file_name(url)),
-    )
+    Some(base.join("anixart").join("images"))
+}
+
+fn cache_path(url: &str) -> Option<PathBuf> {
+    Some(cache_dir()?.join(cache_file_name(url)))
+}
+
+/// Фоновая LRU-очистка дискового кеша изображений (лимит 256 МБ) и уборка старых `.tmp`.
+pub fn prune_cache_async() {
+    let Some(dir) = cache_dir() else {
+        return;
+    };
+    runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                return;
+            };
+            let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+            let mut total = 0u64;
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.contains(".tmp.") {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                entries.push((path, len, mtime));
+            }
+            if total <= MAX_CACHE_BYTES {
+                return;
+            }
+            entries.sort_by_key(|(_, _, mtime)| *mtime);
+            for (path, len, _) in entries {
+                if total <= MAX_CACHE_BYTES {
+                    break;
+                }
+                if std::fs::remove_file(&path).is_ok() {
+                    total = total.saturating_sub(len);
+                }
+            }
+        })
+        .await;
+    });
+}
+
+async fn write_cache_file(path: &std::path::Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let ok = tokio::fs::write(&tmp, bytes).await.is_ok()
+        && tokio::fs::rename(&tmp, path).await.is_ok();
+    if !ok {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
 }
 
 async fn bytes_for(url: &str, path: Option<&PathBuf>) -> Option<(Vec<u8>, bool)> {
     if let Some(path) = path {
         if let Ok(bytes) = tokio::fs::read(path).await {
-            if !bytes.is_empty() {
+            if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES {
                 return Some((bytes, true));
             }
         }
@@ -140,44 +207,62 @@ async fn bytes_for(url: &str, path: Option<&PathBuf>) -> Option<(Vec<u8>, bool)>
     // Повторная проверка кеша на случай, если параллельная задача уже сохранила файл.
     if let Some(path) = path {
         if let Ok(bytes) = tokio::fs::read(path).await {
-            if !bytes.is_empty() {
+            if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES {
                 return Some((bytes, true));
             }
         }
     }
-    let response = http_client().get(url).send().await.ok()?;
+    let valid_http = url::Url::parse(url)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    if !valid_http {
+        return None;
+    }
+    let mut response = http_client().get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let bytes = response.bytes().await.ok()?;
-    if bytes.is_empty() {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_IMAGE_BYTES as u64)
+    {
         return None;
     }
-    if let Some(path) = path {
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+            return None;
         }
-        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        if tokio::fs::write(&tmp, &bytes).await.is_ok() && tokio::fs::rename(&tmp, path).await.is_err()
-        {
-            let _ = tokio::fs::remove_file(&tmp).await;
-        }
+        buf.extend_from_slice(&chunk);
     }
-    Some((bytes.to_vec(), false))
+    if buf.is_empty() {
+        return None;
+    }
+    Some((buf, false))
 }
 
-async fn fetch_decoded(url: String, path: Option<PathBuf>, width: u32, height: u32) -> Option<DecodedRgba> {
+async fn fetch_decoded(
+    url: String,
+    path: Option<PathBuf>,
+    width: u32,
+    height: u32,
+) -> Option<DecodedRgba> {
     let (bytes, from_cache) = bytes_for(&url, path.as_ref()).await?;
+    let bytes_for_cache = (!from_cache).then(|| bytes.clone());
     let decoded = tokio::task::spawn_blocking(move || decode_and_resize(bytes, width, height))
         .await
         .ok()
         .flatten();
-    if decoded.is_none() && from_cache {
-        if let Some(path) = path {
-            let _ = tokio::fs::remove_file(path).await;
+    match (&decoded, &path) {
+        (Some(_), Some(p)) => {
+            if let Some(raw) = bytes_for_cache {
+                write_cache_file(p, &raw).await;
+            }
         }
+        (None, Some(p)) if from_cache => {
+            let _ = tokio::fs::remove_file(p).await;
+        }
+        _ => {}
     }
     decoded
 }
@@ -203,16 +288,24 @@ pub fn load(url: &str, picture: &gtk::Picture) {
             let _ = sender.send(None).await;
             return;
         };
+        let bytes_for_cache = (!from_cache).then(|| bytes.clone());
         let loaded = tokio::task::spawn_blocking(move || match decode_fit(bytes, MAX_FULL_IMAGE_DIM) {
             Ok(decoded) => LoadedImage::Rgba(decoded),
             Err(raw) => LoadedImage::Raw(raw),
         })
         .await
         .ok();
-        let _ = sender.send(loaded.map(|img| (img, path, from_cache))).await;
+        if let (Some(LoadedImage::Rgba(_)), Some(p), Some(raw)) =
+            (&loaded, &path, &bytes_for_cache)
+        {
+            write_cache_file(p, raw).await;
+        }
+        let _ = sender
+            .send(loaded.map(|img| (img, path, from_cache, bytes_for_cache)))
+            .await;
     });
     glib::spawn_future_local(async move {
-        if let Ok(Some((loaded, path, from_cache))) = receiver.recv().await {
+        if let Ok(Some((loaded, path, from_cache, bytes_for_cache))) = receiver.recv().await {
             let Some(picture) = picture.upgrade() else {
                 return;
             };
@@ -225,9 +318,16 @@ pub fn load(url: &str, picture: &gtk::Picture) {
                     let bytes = glib::Bytes::from_owned(raw);
                     if let Ok(texture) = gtk::gdk::Texture::from_bytes(&bytes) {
                         picture.set_paintable(Some(&texture));
+                        if let (Some(p), Some(raw_cache)) = (path, bytes_for_cache) {
+                            runtime::spawn(async move {
+                                write_cache_file(&p, &raw_cache).await;
+                            });
+                        }
                     } else if from_cache {
-                        if let Some(path) = path {
-                            let _ = std::fs::remove_file(path);
+                        if let Some(p) = path {
+                            runtime::spawn(async move {
+                                let _ = tokio::fs::remove_file(p).await;
+                            });
                         }
                     }
                 }

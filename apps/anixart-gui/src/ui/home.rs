@@ -113,7 +113,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
 
     let tabs_scroller = gtk::ScrolledWindow::builder()
         .child(&tabs_bar)
-        .hscrollbar_policy(gtk::PolicyType::External)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
         .hexpand(true)
@@ -169,6 +169,10 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     grid_box.append(&more);
     grid_box.append(&load_error);
 
+    let retry_btn = gtk::Button::with_label("Повторить");
+    retry_btn.add_css_class("pill");
+    retry_btn.set_halign(gtk::Align::Center);
+
     let status = adw::StatusPage::builder()
         .title("Загрузка…")
         .icon_name("content-loading-symbolic")
@@ -197,6 +201,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let state = state.clone();
         let flow = flow.clone();
         let status = status.clone();
+        let retry_btn = retry_btn.clone();
         let stack = stack.clone();
         let more = more.clone();
         let load_error = load_error.clone();
@@ -219,7 +224,10 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                     flow.remove(&child);
                 }
                 scroller.vadjustment().set_value(0.0);
+                status.set_icon_name(Some("content-loading-symbolic"));
                 status.set_title("Загрузка…");
+                status.set_description(None);
+                status.set_child(gtk::Widget::NONE);
                 stack.set_visible_child_name("status");
                 more.set_visible(false);
                 next
@@ -236,6 +244,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 state.clone(),
                 flow.clone(),
                 status.clone(),
+                retry_btn.clone(),
                 stack.clone(),
                 more.clone(),
                 load_error.clone(),
@@ -249,6 +258,11 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
             );
         })
     };
+
+    retry_btn.connect_clicked({
+        let load_page = load_page.clone();
+        move |_| load_page(true)
+    });
 
     for (index, btn) in tab_buttons.iter().enumerate() {
         let all = tab_buttons.clone();
@@ -312,6 +326,7 @@ fn fetch(
     state: AppState,
     flow: gtk::FlowBox,
     status: adw::StatusPage,
+    retry_btn: gtk::Button,
     stack: gtk::Stack,
     more: gtk::Button,
     load_error: gtk::Label,
@@ -329,7 +344,10 @@ fn fetch(
             loading.set(false);
             more.set_sensitive(true);
             if page == 0 {
-                status.set_title(&error.to_string());
+                status.set_icon_name(Some("dialog-error-symbolic"));
+                status.set_title("Не удалось загрузить");
+                status.set_description(Some(&error.to_string()));
+                status.set_child(Some(&retry_btn));
                 stack.set_visible_child_name("status");
             } else {
                 load_error.set_text(&error.to_string());
@@ -358,7 +376,10 @@ fn fetch(
                 if response.content.is_empty() {
                     more.set_visible(false);
                     if page == 0 {
+                        status.set_icon_name(Some("edit-find-symbolic"));
                         status.set_title("Релизов нет");
+                        status.set_description(Some("В этом разделе пока ничего нет"));
+                        status.set_child(gtk::Widget::NONE);
                         stack.set_visible_child_name("status");
                     }
                     return;
@@ -367,19 +388,35 @@ fn fetch(
                     flow.insert(&style::release_poster_card(release, &on_open), -1);
                 }
                 next_page.set(page + 1);
-                more.set_visible(true);
+                let has_more = if response.total_page_count > 0 {
+                    i64::from(page) + 1 < i64::from(response.total_page_count)
+                } else {
+                    !response.content.is_empty()
+                };
+                more.set_visible(has_more);
                 stack.set_visible_child_name("grid");
             }
             Ok(Err(message)) => {
                 if page == 0 {
-                    status.set_title(&message);
+                    status.set_icon_name(Some("dialog-error-symbolic"));
+                    status.set_title("Не удалось загрузить");
+                    status.set_description(Some(&message));
+                    status.set_child(Some(&retry_btn));
                     stack.set_visible_child_name("status");
                 } else {
                     load_error.set_text(&message);
                     load_error.set_visible(true);
                 }
             }
-            Err(_) => {}
+            Err(_) => {
+                if page == 0 {
+                    status.set_icon_name(Some("dialog-error-symbolic"));
+                    status.set_title("Загрузка прервана");
+                    status.set_description(None);
+                    status.set_child(Some(&retry_btn));
+                    stack.set_visible_child_name("status");
+                }
+            }
         }
     });
 }

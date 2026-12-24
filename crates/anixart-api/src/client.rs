@@ -39,8 +39,26 @@ impl ApiClient {
             let path = format!("{}/", base.path());
             base.set_path(&path);
         }
+        let expected_scheme = base.scheme().to_owned();
+        let expected_host = base.host_str().map(str::to_owned);
+        let expected_port = base.port_or_known_default();
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let target = attempt.url();
+            let same_origin = target.scheme() == expected_scheme
+                && target.host_str() == expected_host.as_deref()
+                && target.port_or_known_default() == expected_port;
+            if same_origin {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
         let http = reqwest::Client::builder()
             .user_agent(user_agent())
+            .redirect(redirect_policy)
             .connect_timeout(Duration::from_secs(10))
             // Мобильный клиент использует 10 с; для десктопа даём запас:
             // сервер тратит секунды на проверку OAuth-токенов.
@@ -244,6 +262,20 @@ impl ApiClient {
         let url = self.url(path)?;
         self.send(self.http.post(url).query(&[("token", token)]))
             .await
+    }
+
+    /// `POST` без тела с query-параметрами и необязательным токеном (например, ответы на комментарии).
+    pub async fn post_optional_authed_query<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, ApiError> {
+        let url = self.url(path)?;
+        let mut params = query.to_vec();
+        if let Some(token) = self.token.as_deref() {
+            params.push(("token", token));
+        }
+        self.send(self.http.post(url).query(&params)).await
     }
 
     /// `POST` JSON без авторизации.

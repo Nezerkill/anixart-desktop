@@ -1,12 +1,27 @@
 use regex::Regex;
 use serde_json::Value;
+use url::Url;
 
 use crate::http::Http;
-use crate::{ParsedVideo, ParserError, Stream};
+use crate::{normalize_url, ParsedVideo, ParserError, Stream};
 
-/// Пары `id/ep` из ссылки эпизода.
+/// Пары `id/ep` из ссылки эпизода (независимо от порядка query-параметров).
 #[must_use]
 pub fn release_and_episode(url: &str) -> Option<(String, i64)> {
+    if let Ok(parsed) = Url::parse(&normalize_url(url)) {
+        let mut id = None;
+        let mut ep = None;
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "id" if !v.is_empty() => id = Some(v.into_owned()),
+                "ep" => ep = v.parse::<i64>().ok(),
+                _ => {}
+            }
+        }
+        if let (Some(id), Some(ep)) = (id, ep) {
+            return Some((id, ep));
+        }
+    }
     let regex = Regex::new(r"id=(\d+)&ep=(\d+)").expect("валидная регулярка");
     let captures = regex.captures(url)?;
     Some((captures[1].to_owned(), captures[2].parse().ok()?))
@@ -55,18 +70,25 @@ pub fn extract_from_page(html: &str, episode: i64) -> Vec<Stream> {
         return Vec::new();
     };
     let file = captures[1].replace("\\/", "/");
-    let part_regex = Regex::new(r"\[([0-9]*p)](.*?)(,|$)").expect("валидная регулярка");
+    let file = file.trim();
+    if file.is_empty() {
+        return Vec::new();
+    }
+    let part_regex = Regex::new(r"\[([0-9]+p)](.*?)(,|$)").expect("валидная регулярка");
     let mut streams: Vec<Stream> = part_regex
-        .captures_iter(&file)
-        .map(|captures| Stream {
-            quality: captures[1].to_owned(),
-            url: captures[2].to_owned(),
+        .captures_iter(file)
+        .filter_map(|captures| {
+            let url = captures[2].trim();
+            (!url.is_empty()).then(|| Stream {
+                quality: captures[1].to_owned(),
+                url: normalize_url(url),
+            })
         })
         .collect();
     if streams.is_empty() {
         streams.push(Stream {
             quality: "Default".to_owned(),
-            url: file,
+            url: normalize_url(file),
         });
     }
     streams

@@ -9,6 +9,16 @@ pub mod envelope;
 pub mod episode;
 pub mod notification;
 
+/// `null` в JSON трактуется как значение по умолчанию (сервер AnixArt часто присылает `null`).
+pub(crate) fn de_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    use serde::Deserialize;
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 pub use article::{
     Article, ArticleBlock, ArticleData, ArticlePayload, ArticleResponse, ChannelBrief, EmbedData,
     HeaderData, ListData, MediaData, MediaFile, ParagraphData, ProfileSlim, QuoteData,

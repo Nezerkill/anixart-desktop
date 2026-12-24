@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "profile": "app",
+  "enabled": true,
+  "requireSpecBeforeWrite": false,
+  "specPath": "Spec.md",
+  "maxContinuations": 4,
+  "runOnlyWhenDirty": true,
+  "forbidMarkersInAddedLines": [
+    "TODO",
+    "FIXME",
+    "XXX",
+    "HACK",
+    "PLACEHOLDER",
+    "NOT_IMPLEMENTED"
+  ],
+  "markerIgnorePaths": [
+    ".agents/",
+    "docs/",
+    "*.md"
+  ],
+  "commands": [
+    {
+      "name": "clippy",
+      "cmd": "if command -v nix >/dev/null 2>&1; then nix develop --command cargo clippy --workspace --all-targets -- -D warnings; else distrobox-host-exec nix develop --command cargo clippy --workspace --all-targets -- -D warnings; fi",
+      "whenExists": "flake.nix",
+      "timeout": 180
+    },
+    {
+      "name": "test",
+      "cmd": "if command -v nix >/dev/null 2>&1; then nix develop --command cargo test --workspace -- --quiet; else distrobox-host-exec nix develop --command cargo test --workspace -- --quiet; fi",
+      "whenExists": "flake.nix",
+      "timeout": 180
+    },
+    {
+      "name": "nix-eval",
+      "cmd": "if command -v nix >/dev/null 2>&1; then nix-instantiate --parse nix/package.nix >/dev/null && nix eval .#packages.x86_64-linux.default.name; else distrobox-host-exec sh -c 'nix-instantiate --parse nix/package.nix >/dev/null && nix eval .#packages.x86_64-linux.default.name'; fi",
+      "whenExists": "nix/package.nix",
+      "timeout": 60
+    }
+  ],
+  "manualChecklist": [
+    "Запуск anixart-gui на Wayland/Hyprland: воспроизведение серии, PiP, fullscreen, клавиатурные дропдауны",
+    "Комментарии: раскрытие ответов (POST), голосование, удаление с подтверждением",
+    "Загрузки: прямое MP4 и HLS (ffmpeg), отмена, офлайн-воспроизведение и удаление файла с подтверждением",
+    "Светлые и встроенные темы (включая сайдбар поверх dank-colors.css и контраст пиллов)"
+  ]
+}

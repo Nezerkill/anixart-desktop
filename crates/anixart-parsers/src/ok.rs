@@ -32,12 +32,15 @@ pub fn extract_streams(html: &str) -> Vec<Stream> {
     if !options.contains("\"provider\":\"UPLOADED_ODKL\"") || options.contains("\"is_live\":true") {
         return Vec::new();
     }
-    let video_regex = Regex::new(r#""name":"(\w+)".*?"url":"(.*?)""#).expect("валидная регулярка");
+    let video_regex =
+        Regex::new(r#""name":"(\w+)"[^}]*?"url":"(.*?)""#).expect("валидная регулярка");
     video_regex
         .captures_iter(&options)
         .filter_map(|captures| {
             let quality = quality_for(&captures[1])?;
-            let url = captures[2].replace("\\u0026", "&");
+            let url = captures[2]
+                .replace("\\u0026", "&")
+                .replace("&amp;", "&");
             (url.starts_with("http") && !url.contains("disallowed")).then(|| Stream {
                 quality: quality.to_owned(),
                 url,

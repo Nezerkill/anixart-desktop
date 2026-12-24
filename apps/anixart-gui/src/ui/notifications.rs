@@ -96,6 +96,7 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
     let read_all = gtk::Button::with_label("Прочитать все");
     read_all.add_css_class("flat");
     read_all.add_css_class("caption");
+    read_all.set_visible(false);
 
     let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     top_bar.append(&header_title);
@@ -125,9 +126,16 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
     empty_box.append(&empty_icon);
     empty_box.append(&status);
 
+    let err_label = gtk::Label::new(None);
+    err_label.add_css_class("error");
+    err_label.add_css_class("caption");
+    err_label.set_wrap(true);
+    err_label.set_visible(false);
+
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
     inner.append(&list);
     inner.append(&more);
+    inner.append(&err_label);
     inner.append(&empty_box);
 
     let scroller = gtk::ScrolledWindow::builder()
@@ -138,7 +146,7 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
         .build();
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    body.set_width_request(400);
+    body.set_width_request(380);
     body.set_margin_top(8);
     body.set_margin_bottom(8);
     body.set_margin_start(8);
@@ -174,30 +182,58 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
     let current_page = Rc::new(Cell::new(0u32));
     let total_pages = Rc::new(Cell::new(0i32));
     let loading = Rc::new(Cell::new(false));
+    let load_gen = Rc::new(Cell::new(0u64));
 
     let load: Rc<dyn Fn(u32)> = {
         let state = state.clone();
         let list = list.clone();
         let more = more.clone();
+        let read_all = read_all.clone();
+        let err_label = err_label.clone();
         let empty_box = empty_box.clone();
         let status = status.clone();
         let current_page = current_page.clone();
         let total_pages = total_pages.clone();
         let loading = loading.clone();
+        let load_gen = load_gen.clone();
         let popover = popover.clone();
         let on_open = on_open.clone();
         Rc::new(move |page: u32| {
-            if loading.replace(true) {
-                return;
-            }
-            if page == 0 {
+            if !state.is_authed() {
+                load_gen.set(load_gen.get().wrapping_add(1));
                 while let Some(child) = list.first_child() {
                     list.remove(&child);
                 }
                 list.set_visible(false);
+                more.set_visible(false);
+                read_all.set_visible(false);
+                err_label.set_visible(false);
+                status.set_text("Войдите в аккаунт, чтобы видеть уведомления");
+                empty_box.set_visible(true);
+                loading.set(false);
+                return;
+            }
+            if page != 0 && loading.get() {
+                return;
+            }
+            let expected_gen = if page == 0 {
+                let next = load_gen.get().wrapping_add(1);
+                load_gen.set(next);
+                while let Some(child) = list.first_child() {
+                    list.remove(&child);
+                }
+                list.set_visible(false);
+                more.set_visible(false);
+                read_all.set_visible(false);
                 status.set_text("Загрузка…");
                 empty_box.set_visible(true);
-            }
+                next
+            } else {
+                load_gen.get()
+            };
+            let epoch = state.session_epoch();
+            err_label.set_visible(false);
+            loading.set(true);
             more.set_sensitive(false);
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
@@ -212,17 +248,26 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let state = state.clone();
                 let list = list.clone();
                 let more = more.clone();
+                let read_all = read_all.clone();
+                let err_label = err_label.clone();
                 let empty_box = empty_box.clone();
                 let status = status.clone();
                 let current_page = current_page.clone();
                 let total_pages = total_pages.clone();
                 let loading = loading.clone();
+                let load_gen = load_gen.clone();
                 let popover = popover.clone();
                 let on_open = on_open.clone();
                 async move {
-                    match receiver.recv().await {
+                    let received = receiver.recv().await;
+                    if load_gen.get() != expected_gen || state.session_epoch() != epoch {
+                        return;
+                    }
+                    loading.set(false);
+                    match received {
                         Ok(Ok(response)) => {
                             current_page.set(page);
                             total_pages.set(response.total_page_count);
@@ -231,6 +276,7 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
                             }
                             let has_items = list.first_child().is_some();
                             list.set_visible(has_items);
+                            read_all.set_visible(has_items);
                             empty_box.set_visible(!has_items);
                             if !has_items {
                                 status.set_text("Уведомлений пока нет");
@@ -239,13 +285,19 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
                             more.set_sensitive(true);
                         }
                         Ok(Err(message)) => {
-                            status.set_text(&message);
-                            empty_box.set_visible(true);
+                            if page == 0 {
+                                status.set_text(&message);
+                                empty_box.set_visible(true);
+                            } else {
+                                err_label.set_text(&message);
+                                err_label.set_visible(true);
+                            }
                             more.set_sensitive(true);
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            more.set_sensitive(true);
+                        }
                     }
-                    loading.set(false);
                 }
             });
         })
@@ -253,11 +305,15 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
 
     read_all.connect_clicked({
         let state = state.clone();
-        let status = status.clone();
-        let empty_box = empty_box.clone();
+        let err_label = err_label.clone();
         let badge = badge.clone();
         let load = load.clone();
-        move |_| {
+        move |btn| {
+            if !state.is_authed() {
+                return;
+            }
+            btn.set_sensitive(false);
+            err_label.set_visible(false);
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
@@ -272,19 +328,20 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, gtk::
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
-                let status = status.clone();
-                let empty_box = empty_box.clone();
+                let btn = btn.clone();
+                let err_label = err_label.clone();
                 let badge = badge.clone();
                 let load = load.clone();
                 async move {
+                    btn.set_sensitive(true);
                     match receiver.recv().await {
                         Ok(Ok(())) => {
                             badge.set_visible(false);
                             load(0);
                         }
                         Ok(Err(message)) => {
-                            status.set_text(&message);
-                            empty_box.set_visible(true);
+                            err_label.set_text(&message);
+                            err_label.set_visible(true);
                         }
                         Err(_) => {}
                     }

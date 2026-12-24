@@ -6,42 +6,59 @@
   wrapGAppsHook4,
   makeDesktopItem,
   copyDesktopItems,
+  librsvg,
   gtk4,
   libadwaita,
   mpv,
-  sqlite,
   xdg-utils,
   libnotify,
-  ffmpeg,
+  ffmpeg-headless,
+  matugen,
 }:
 
+let
+  filteredSrc = lib.fileset.toSource {
+    root = src;
+    fileset = lib.fileset.unions [
+      (src + "/Cargo.toml")
+      (src + "/Cargo.lock")
+      (src + "/crates")
+      (src + "/apps")
+    ];
+  };
+in
 rustPlatform.buildRustPackage {
   pname = "anixart-gui";
   version = "0.1.0";
-  inherit src;
+  src = filteredSrc;
 
   cargoLock.lockFile = ../Cargo.lock;
+  cargoBuildFlags = [
+    "-p"
+    "anixart-gui"
+  ];
+  cargoTestFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     pkg-config
     wrapGAppsHook4
     copyDesktopItems
+    librsvg
   ];
   buildInputs = [
     gtk4
     libadwaita
     mpv
-    sqlite
   ];
 
   desktopItems = [
     (makeDesktopItem {
-      name = "com.swiftsoft.anixartd.desktop";
+      name = "com.swiftsoft.anixartd";
       desktopName = "AnixArt";
       genericName = "Anime Client";
       comment = "AnixArt desktop client (GTK4 + libmpv)";
       exec = "anixart-gui";
-      icon = "com.swiftsoft.anixartd.desktop";
+      icon = "com.swiftsoft.anixartd";
       categories = [
         "AudioVideo"
         "Video"
@@ -54,13 +71,26 @@ rustPlatform.buildRustPackage {
         "video"
         "player"
       ];
-      startupWMClass = "com.swiftsoft.anixartd.desktop";
+      startupWMClass = "com.swiftsoft.anixartd";
     })
   ];
 
   postInstall = ''
-    install -Dm644 apps/anixart-gui/assets/com.swiftsoft.anixartd.desktop.svg \
-      $out/share/icons/hicolor/scalable/apps/com.swiftsoft.anixartd.desktop.svg
+    icon_src=apps/anixart-gui/assets/com.swiftsoft.anixartd.desktop.svg
+    install -Dm644 "$icon_src" \
+      $out/share/icons/hicolor/scalable/apps/com.swiftsoft.anixartd.svg
+    for size in 48 128 256; do
+      mkdir -p "$out/share/icons/hicolor/''${size}x''${size}/apps"
+      rsvg-convert -w "$size" -h "$size" "$icon_src" \
+        -o "$out/share/icons/hicolor/''${size}x''${size}/apps/com.swiftsoft.anixartd.png"
+    done
+  '';
+
+  preCheck = ''
+    export HOME="$TMPDIR"
+    export XDG_CONFIG_HOME="$TMPDIR/config"
+    export XDG_CACHE_HOME="$TMPDIR/cache"
+    export XDG_DATA_HOME="$TMPDIR/data"
   '';
 
   preFixup = ''
@@ -68,13 +98,11 @@ rustPlatform.buildRustPackage {
       lib.makeBinPath [
         xdg-utils
         libnotify
-        ffmpeg
+        ffmpeg-headless
+        matugen
       ]
     })
   '';
-
-  # Юнит-тесты с GTK/mpv требуют графического окружения и в песочнице не нужны.
-  doCheck = false;
 
   meta = {
     description = "AnixArt desktop client (GTK4 + libmpv)";

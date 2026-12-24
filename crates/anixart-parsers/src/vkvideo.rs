@@ -30,11 +30,16 @@ pub fn video_ids(url: &str) -> Option<(String, String, Option<String>)> {
 /// Embed-URL, который отдаёт страницу с прямыми ссылками.
 #[must_use]
 pub fn embed_url(oid: &str, id: &str, hash: Option<&str>) -> String {
-    let mut url = format!("https://vk.com/video_ext.php?oid={oid}&id={id}");
-    if let Some(hash) = hash {
-        url.push_str(&format!("&hash={hash}"));
+    let mut url = url::Url::parse("https://vk.com/video_ext.php").expect("валидный URL");
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("oid", oid);
+        pairs.append_pair("id", id);
+        if let Some(hash) = hash {
+            pairs.append_pair("hash", hash);
+        }
     }
-    url
+    url.to_string()
 }
 
 /// Качества из HTML embed-страницы (`"url720":"..."`).

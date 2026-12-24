@@ -1,44 +1,90 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use anixart_parsers::{ParsedVideo, Stream};
 use libadwaita as adw;
 
 use crate::downloads::{format_bytes, format_duration, DownloadItem, DownloadStatus};
 use crate::state::AppState;
 use crate::ui::episodes::PlaySink;
+use crate::ui::style;
 
-fn open_folder(path: &std::path::Path) {
-    let dir = if path.is_file() {
-        path.parent().unwrap_or(path)
-    } else {
-        path
-    };
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+fn open_file_parent(path: &std::path::Path) {
+    let dir = path.parent().unwrap_or(path);
+    let _ = style::open_local_dir(dir);
 }
 
-fn play_local_file(sink: &PlaySink, item: &DownloadItem, path: PathBuf) {
+fn play_local_file(state: &AppState, sink: &PlaySink, item: &DownloadItem, path: PathBuf) {
+    if !path.is_file() {
+        state.downloads().remove(item.id, false);
+        return;
+    }
     let title = format!("{} — {}", item.release_title, item.episode_name);
-    (sink.open)(&title);
-    let parsed = ParsedVideo {
-        streams: vec![Stream {
-            quality: if item.quality_label.is_empty() {
-                "Локальный".to_owned()
-            } else {
-                format!("{} (офлайн)", item.quality_label)
-            },
-            url: path.to_string_lossy().into_owned(),
-        }],
-        cookie: None,
-        referer: None,
-    };
-    (sink.play)(
-        parsed,
+    (sink.clear_playlist)();
+    (sink.play_local)(
+        path,
         &title,
         Some((item.key.release_id, item.key.source_id, item.key.position)),
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusPhase {
+    Queued,
+    Resolving,
+    Downloading,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+fn phase_of(status: &DownloadStatus) -> StatusPhase {
+    match status {
+        DownloadStatus::Queued => StatusPhase::Queued,
+        DownloadStatus::Resolving => StatusPhase::Resolving,
+        DownloadStatus::Downloading { .. } => StatusPhase::Downloading,
+        DownloadStatus::Completed { .. } => StatusPhase::Completed,
+        DownloadStatus::Failed { .. } => StatusPhase::Failed,
+        DownloadStatus::Cancelled => StatusPhase::Cancelled,
+    }
+}
+
+struct ProgressWidgets {
+    bar: gtk::ProgressBar,
+    label: gtk::Label,
+}
+
+fn format_downloading_status(
+    progress: Option<f64>,
+    bytes_done: u64,
+    bytes_total: Option<u64>,
+    time_secs: Option<f64>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = progress {
+        parts.push(format!("{}%", (p * 100.0).round() as i32));
+    } else {
+        parts.push("Скачивание…".to_owned());
+    }
+    if let Some(t) = time_secs {
+        parts.push(format_duration(t));
+    }
+    match bytes_total {
+        Some(total) if total > 0 => {
+            parts.push(format!(
+                "{} / {}",
+                format_bytes(bytes_done),
+                format_bytes(total)
+            ));
+        }
+        _ if bytes_done > 0 => {
+            parts.push(format_bytes(bytes_done));
+        }
+        _ => {}
+    }
+    parts.join(" · ")
 }
 
 fn download_row(
@@ -46,6 +92,7 @@ fn download_row(
     item: &DownloadItem,
     popover: &gtk::Popover,
     sink: &PlaySink,
+    progress_map: &mut HashMap<u64, ProgressWidgets>,
 ) -> gtk::Widget {
     let row = gtk::ListBoxRow::new();
     row.set_activatable(false);
@@ -111,13 +158,14 @@ fn download_row(
                 .build();
             play_btn.add_css_class("flat");
             play_btn.connect_clicked({
+                let state = state.clone();
                 let sink = sink.clone();
                 let item = item.clone();
                 let path = path.clone();
                 let popover = popover.clone();
                 move |_| {
                     popover.popdown();
-                    play_local_file(&sink, &item, path.clone());
+                    play_local_file(&state, &sink, &item, path.clone());
                 }
             });
 
@@ -128,7 +176,7 @@ fn download_row(
             folder_btn.add_css_class("flat");
             folder_btn.connect_clicked({
                 let path = path.clone();
-                move |_| open_folder(&path)
+                move |_| open_file_parent(&path)
             });
 
             let delete_btn = gtk::Button::builder()
@@ -138,7 +186,20 @@ fn download_row(
             delete_btn.add_css_class("flat");
             delete_btn.connect_clicked({
                 let downloads = downloads.clone();
-                move |_| downloads.remove(item_id, true)
+                let popover = popover.clone();
+                let ep_title = format!("{} — {}", item.release_title, item.episode_name);
+                move |btn| {
+                    popover.popdown();
+                    let downloads = downloads.clone();
+                    style::confirm_destructive(
+                        btn,
+                        "Удалить скачанную серию?",
+                        &format!("Файл «{ep_title}» будет безвозвратно удалён с диска."),
+                        "Удалить",
+                        true,
+                        move || downloads.remove(item_id, true),
+                    );
+                }
             });
 
             actions.append(&play_btn);
@@ -210,34 +271,20 @@ fn download_row(
                 bar.set_pulse_step(0.25);
                 bar.pulse();
             }
-            let mut parts = Vec::new();
-            if let Some(p) = progress {
-                parts.push(format!("{}%", (p * 100.0).round() as i32));
-            } else {
-                parts.push("Скачивание…".to_owned());
-            }
-            if let Some(t) = time_secs {
-                parts.push(format_duration(*t));
-            }
-            match bytes_total {
-                Some(total) if *total > 0 => {
-                    parts.push(format!(
-                        "{} / {}",
-                        format_bytes(*bytes_done),
-                        format_bytes(*total)
-                    ));
-                }
-                _ if *bytes_done > 0 => {
-                    parts.push(format_bytes(*bytes_done));
-                }
-                _ => {}
-            }
-            let status_lbl = gtk::Label::new(Some(&parts.join(" · ")));
+            let text = format_downloading_status(*progress, *bytes_done, *bytes_total, *time_secs);
+            let status_lbl = gtk::Label::new(Some(&text));
             status_lbl.add_css_class("caption");
             status_lbl.add_css_class("dim-label");
             status_lbl.set_xalign(0.0);
             root.append(&bar);
             root.append(&status_lbl);
+            progress_map.insert(
+                item_id,
+                ProgressWidgets {
+                    bar,
+                    label: status_lbl,
+                },
+            );
         }
         DownloadStatus::Completed { size_bytes, .. } => {
             let status_lbl = gtk::Label::new(Some(&format!(
@@ -284,7 +331,9 @@ pub fn button(state: &AppState, sink: PlaySink) -> gtk::Widget {
     open_dir_btn.add_css_class("flat");
     open_dir_btn.connect_clicked({
         let state = state.clone();
-        move |_| open_folder(&state.download_dir())
+        move |_| {
+            let _ = style::open_local_dir(&state.download_dir());
+        }
     });
 
     let clear_btn = gtk::Button::with_label("Очистить ошибки");
@@ -334,7 +383,7 @@ pub fn button(state: &AppState, sink: PlaySink) -> gtk::Widget {
         .build();
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    body.set_width_request(430);
+    body.set_width_request(380);
     body.set_margin_top(8);
     body.set_margin_bottom(8);
     body.set_margin_start(8);
@@ -356,15 +405,60 @@ pub fn button(state: &AppState, sink: PlaySink) -> gtk::Widget {
     badge.set_can_target(false);
     badge.set_visible(false);
 
-    let refresh_list: Rc<dyn Fn()> = {
+    let rendered_signature: Rc<RefCell<Vec<(u64, StatusPhase, String)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let progress_widgets: Rc<RefCell<HashMap<u64, ProgressWidgets>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+
+    let refresh_list: Rc<dyn Fn(bool)> = {
         let state = state.clone();
         let list = list.clone();
         let empty_box = empty_box.clone();
         let clear_btn = clear_btn.clone();
         let popover = popover.clone();
         let sink = sink.clone();
-        Rc::new(move || {
+        let rendered_signature = rendered_signature.clone();
+        let progress_widgets = progress_widgets.clone();
+        Rc::new(move |force_rebuild: bool| {
             let items = state.downloads().items();
+            let next_sig: Vec<(u64, StatusPhase, String)> = items
+                .iter()
+                .map(|i| (i.id, phase_of(&i.status), i.quality_label.clone()))
+                .collect();
+
+            // Если структура и фазы задач не изменились — обновляем только прогресс-бары in-place,
+            // чтобы не сбрасывать фокус/hover и не терять клики по кнопкам отмены.
+            if !force_rebuild && *rendered_signature.borrow() == next_sig {
+                let widgets = progress_widgets.borrow();
+                for item in &items {
+                    if let DownloadStatus::Downloading {
+                        progress,
+                        bytes_done,
+                        bytes_total,
+                        time_secs,
+                    } = &item.status
+                    {
+                        if let Some(w) = widgets.get(&item.id) {
+                            if let Some(p) = progress {
+                                w.bar.set_fraction(p.clamp(0.0, 1.0));
+                            } else {
+                                w.bar.set_pulse_step(0.25);
+                                w.bar.pulse();
+                            }
+                            w.label.set_text(&format_downloading_status(
+                                *progress,
+                                *bytes_done,
+                                *bytes_total,
+                                *time_secs,
+                            ));
+                        }
+                    }
+                }
+                return;
+            }
+
+            *rendered_signature.borrow_mut() = next_sig;
+            let mut new_widgets = HashMap::new();
             while let Some(child) = list.first_child() {
                 list.remove(&child);
             }
@@ -379,8 +473,15 @@ pub fn button(state: &AppState, sink: PlaySink) -> gtk::Widget {
             list.set_visible(has_items);
             empty_box.set_visible(!has_items);
             for item in &items {
-                list.append(&download_row(&state, item, &popover, &sink));
+                list.append(&download_row(
+                    &state,
+                    item,
+                    &popover,
+                    &sink,
+                    &mut new_widgets,
+                ));
             }
+            *progress_widgets.borrow_mut() = new_widgets;
         })
     };
 
@@ -400,7 +501,7 @@ pub fn button(state: &AppState, sink: PlaySink) -> gtk::Widget {
 
     popover.connect_show({
         let refresh_list = refresh_list.clone();
-        move |_| refresh_list()
+        move |_| refresh_list(true)
     });
 
     let token = state.downloads().subscribe(Rc::new({
@@ -410,7 +511,7 @@ pub fn button(state: &AppState, sink: PlaySink) -> gtk::Widget {
         move || {
             sync_badge();
             if popover.is_visible() {
-                refresh_list();
+                refresh_list(false);
             }
         }
     }));

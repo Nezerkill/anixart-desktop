@@ -1,21 +1,25 @@
+use std::fmt;
+
 use serde::Deserialize;
 
-/// `null` в JSON трактуется как значение по умолчанию (сервер иногда присылает null).
-pub(crate) fn de_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
+pub(crate) use super::de_default;
 
 /// Токен профиля: `id` + сам токен, который передаётся как `?token=`.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 pub struct ProfileToken {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub token: String,
+}
+
+impl fmt::Debug for ProfileToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileToken")
+            .field("id", &self.id)
+            .field("has_token", &!self.token.is_empty())
+            .finish()
+    }
 }
 
 /// Профиль пользователя (ключевые поля; неизвестные игнорируются).
@@ -30,20 +34,20 @@ pub struct Profile {
     pub login: String,
     pub avatar: Option<String>,
     pub status: Option<String>,
-    #[serde(rename = "privilege_level", alias = "privilegeLevel")]
+    #[serde(rename = "privilege_level", alias = "privilegeLevel", default, deserialize_with = "de_default")]
     pub privilege_level: i64,
-    #[serde(rename = "rating_score", alias = "ratingScore")]
+    #[serde(rename = "rating_score", alias = "ratingScore", default, deserialize_with = "de_default")]
     pub rating_score: f64,
-    #[serde(rename = "is_banned", alias = "isBanned")]
+    #[serde(rename = "is_banned", alias = "isBanned", default, deserialize_with = "de_default")]
     pub is_banned: bool,
-    #[serde(rename = "is_perm_banned", alias = "isPermBanned")]
+    #[serde(rename = "is_perm_banned", alias = "isPermBanned", default, deserialize_with = "de_default")]
     pub is_perm_banned: bool,
     #[serde(rename = "is_sponsor", alias = "isSponsor")]
     #[serde(default, deserialize_with = "de_default")]
     pub is_sponsor: bool,
-    #[serde(default, deserialize_with = "de_default")]
+    #[serde(alias = "isOnline", default, deserialize_with = "de_default")]
     pub is_online: bool,
-    #[serde(default, deserialize_with = "de_default")]
+    #[serde(alias = "isVerified", default, deserialize_with = "de_default")]
     pub is_verified: bool,
     #[serde(rename = "is_vk_bound", alias = "isVkBound")]
     #[serde(default, deserialize_with = "de_default")]
@@ -217,7 +221,9 @@ pub struct ProfileBrief {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ReleaseStatus {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
 }
 
@@ -285,7 +291,7 @@ pub struct Release {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Episode {
-    #[serde(rename = "@id")]
+    #[serde(rename = "@id", alias = "id", default, deserialize_with = "de_default")]
     pub id: i64,
     #[serde(default, deserialize_with = "de_default")]
     pub name: String,

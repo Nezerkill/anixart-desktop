@@ -1,15 +1,20 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use anixart_api::models::Profile;
 use anixart_api::store::{FileTokenStore, TokenStore};
 use libadwaita as adw;
+use tokio::sync::Notify;
 
 use crate::api;
 use crate::config;
 use crate::google_oauth;
+use crate::runtime;
 use crate::state::AppState;
+use crate::ui::style;
 
 #[derive(Clone, Default)]
 struct GooglePending {
@@ -20,10 +25,9 @@ struct GooglePending {
 }
 
 /// Экран входа. При успехе токен сохраняется и вызывается `on_success`.
-pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -> gtk::Box {
-    let brand_icon = gtk::Image::from_icon_name("starred-symbolic");
-    brand_icon.set_pixel_size(40);
-    brand_icon.add_css_class("accent");
+pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -> gtk::Widget {
+    let brand_icon = gtk::Image::from_icon_name(crate::APP_ID);
+    brand_icon.set_pixel_size(56);
 
     let title = gtk::Label::new(Some("AnixArt"));
     title.add_css_class("title-1");
@@ -118,9 +122,29 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
     container.set_hexpand(true);
     container.set_vexpand(true);
     container.set_valign(gtk::Align::Center);
+    container.set_margin_top(24);
+    container.set_margin_bottom(24);
+    container.set_margin_start(16);
+    container.set_margin_end(16);
     container.append(&form);
 
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .hexpand(true)
+        .child(&container)
+        .build();
+
     let pending: Rc<RefCell<GooglePending>> = Rc::new(RefCell::new(GooglePending::default()));
+    let oauth_cancel: Rc<RefCell<Option<Arc<Notify>>>> = Rc::new(RefCell::new(None));
+    scroller.connect_destroy({
+        let oauth_cancel = oauth_cancel.clone();
+        move |_| {
+            if let Some(cancel) = oauth_cancel.borrow_mut().take() {
+                cancel.notify_waiters();
+            }
+        }
+    });
 
     // Сохранение сессии и переход в приложение.
     let finish: Rc<dyn Fn(String, Option<Profile>)> = Rc::new({
@@ -131,8 +155,12 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
         let password = password.clone();
         let google_box = google_box.clone();
         let restore_box = restore_box.clone();
+        let oauth_cancel = oauth_cancel.clone();
         move |token, profile| match store.save(&token) {
             Ok(()) => {
+                if let Some(cancel) = oauth_cancel.borrow_mut().take() {
+                    cancel.notify_waiters();
+                }
                 state.set_token(Some(token));
                 if let Some(id) = profile.as_ref().map(|profile| profile.id) {
                     config::save_profile_id(id);
@@ -208,101 +236,141 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
     google.connect_clicked({
         let state = state.clone();
         let error = error.clone();
+        let spinner = spinner.clone();
         let pending = pending.clone();
         let google_box = google_box.clone();
         let google_login = google_login.clone();
         let google_hint = google_hint.clone();
         let finish = finish.clone();
-        move |_| {
+        let oauth_cancel = oauth_cancel.clone();
+        move |btn| {
+            // Повторное нажатие во время ожидания отменяет текущий loopback-слушатель.
+            if let Some(cancel) = oauth_cancel.borrow_mut().take() {
+                cancel.notify_waiters();
+                btn.set_label("Войти через Google");
+                spinner.stop();
+                spinner.set_visible(false);
+                error.set_text("");
+                return;
+            }
             let Some(config) = google_oauth::config_from_env() else {
                 error.set_text(
                     "Google-вход не настроен: задайте ANIXART_GOOGLE_CLIENT_ID (OAuth-клиент типа Desktop)",
                 );
                 return;
             };
-            let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-                Ok(listener) => listener,
-                Err(bind_error) => {
-                    error.set_text(&bind_error.to_string());
-                    return;
-                }
-            };
-            let Ok(address) = listener.local_addr() else {
-                error.set_text("не удалось получить локальный адрес");
-                return;
-            };
-            let redirect_uri = format!("http://127.0.0.1:{}/", address.port());
             let (verifier, challenge) = google_oauth::pkce_pair();
             let state_value = google_oauth::random_string(16);
-            let url = google_oauth::auth_url(&config, &redirect_uri, &challenge, &state_value);
-            if let Err(open_error) = std::process::Command::new("xdg-open").arg(&url).spawn() {
-                error.set_text(&format!("не удалось открыть браузер: {open_error}"));
-                return;
-            }
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let expected = state_value.clone();
-            std::thread::spawn(move || {
-                let _ = sender.send(google_oauth::accept_callback(listener, &expected));
+            let cancel = Arc::new(Notify::new());
+            *oauth_cancel.borrow_mut() = Some(cancel.clone());
+
+            btn.set_label("Отменить вход через Google");
+            error.set_text("");
+            spinner.set_visible(true);
+            spinner.start();
+
+            let (tx, rx) = async_channel::bounded(1);
+            let config_for_task = config.clone();
+            let cancel_for_task = cancel.clone();
+            runtime::spawn(async move {
+                let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        let _ = tx.send(Err(format!("не удалось открыть локальный порт: {err}"))).await;
+                        return;
+                    }
+                };
+                let Ok(address) = listener.local_addr() else {
+                    let _ = tx.send(Err("не удалось получить локальный адрес".to_owned())).await;
+                    return;
+                };
+                let redirect_uri = format!("http://127.0.0.1:{}/", address.port());
+                let url = google_oauth::auth_url(&config_for_task, &redirect_uri, &challenge, &state_value);
+                if let Err(err) = style::open_http_url(&url) {
+                    let _ = tx.send(Err(format!("не удалось открыть браузер: {err}"))).await;
+                    return;
+                }
+                let res = google_oauth::accept_callback_async(
+                    listener,
+                    &state_value,
+                    cancel_for_task,
+                    Duration::from_secs(180),
+                )
+                .await
+                .map(|code| (code, redirect_uri));
+                let _ = tx.send(res).await;
             });
 
-            glib::timeout_add_local(std::time::Duration::from_millis(250), {
+            glib::spawn_future_local({
+                let btn = btn.clone();
                 let state = state.clone();
                 let error = error.clone();
-                let config = config.clone();
-                let redirect_uri = redirect_uri.clone();
-                let verifier = verifier.clone();
+                let spinner = spinner.clone();
                 let pending = pending.clone();
                 let google_box = google_box.clone();
                 let google_login = google_login.clone();
                 let google_hint = google_hint.clone();
                 let finish = finish.clone();
-                move || match receiver.try_recv() {
-                    Ok(Ok(code)) => {
-                        let client = match state.client() {
-                            Ok(client) => client,
-                            Err(client_error) => {
-                                error.set_text(&client_error.to_string());
-                                return glib::ControlFlow::Break;
-                            }
-                        };
-                        let receiver = api::google_login(
-                            client,
-                            config.clone(),
-                            code,
-                            verifier.clone(),
-                            redirect_uri.clone(),
-                        );
-                        glib::spawn_future_local({
-                            let pending = pending.clone();
-                            let google_box = google_box.clone();
-                            let google_login = google_login.clone();
-                            let google_hint = google_hint.clone();
-                            let error = error.clone();
-                            let finish = finish.clone();
-                            async move {
-                                let outcome = match receiver.recv().await {
-                                    Ok(result) => result,
-                                    Err(_) => Err("Google-вход отменён".to_owned()),
-                                };
-                                handle_google_outcome(
-                                    outcome,
-                                    &pending,
-                                    &google_box,
-                                    &google_login,
-                                    &google_hint,
-                                    &error,
-                                    &finish,
-                                );
-                            }
-                        });
-                        glib::ControlFlow::Break
+                let oauth_cancel = oauth_cancel.clone();
+                async move {
+                    let cb_res = rx.recv().await;
+                    // Снимаем текущий cancel-маркер, только если он всё ещё наш.
+                    let is_same = oauth_cancel
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &cancel));
+                    if is_same {
+                        *oauth_cancel.borrow_mut() = None;
+                        btn.set_label("Войти через Google");
                     }
-                    Ok(Err(message)) => {
-                        error.set_text(&message);
-                        glib::ControlFlow::Break
+                    match cb_res {
+                        Ok(Ok((code, redirect_uri))) => {
+                            let client = match state.client() {
+                                Ok(client) => client,
+                                Err(client_error) => {
+                                    spinner.stop();
+                                    spinner.set_visible(false);
+                                    error.set_text(&client_error.to_string());
+                                    return;
+                                }
+                            };
+                            btn.set_sensitive(false);
+                            let receiver = api::google_login(
+                                client,
+                                config,
+                                code,
+                                verifier,
+                                redirect_uri,
+                            );
+                            let outcome = match receiver.recv().await {
+                                Ok(result) => result,
+                                Err(_) => Err("Google-вход отменён".to_owned()),
+                            };
+                            spinner.stop();
+                            spinner.set_visible(false);
+                            btn.set_sensitive(true);
+                            handle_google_outcome(
+                                outcome,
+                                &pending,
+                                &google_box,
+                                &google_login,
+                                &google_hint,
+                                &error,
+                                &finish,
+                            );
+                        }
+                        Ok(Err(message)) => {
+                            spinner.stop();
+                            spinner.set_visible(false);
+                            if is_same {
+                                error.set_text(&message);
+                            }
+                        }
+                        Err(_) => {
+                            spinner.stop();
+                            spinner.set_visible(false);
+                        }
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
                 }
             });
         }
@@ -318,7 +386,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
         let google_hint = google_hint.clone();
         let error = error.clone();
         let finish = finish.clone();
-        move |_| {
+        move |btn| {
             let login_text = google_login.text().to_string();
             let email_text = google_email.text().to_string();
             if login_text.trim().is_empty() || email_text.trim().is_empty() {
@@ -342,8 +410,10 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                 stored.login = login_text.clone();
                 stored.email = email_text.clone();
             }
+            btn.set_sensitive(false);
             let receiver = api::google_sign_up(client, id_token, login_text, email_text);
             glib::spawn_future_local({
+                let btn = btn.clone();
                 let pending = pending.clone();
                 let google_box = google_box.clone();
                 let google_login = google_login.clone();
@@ -356,6 +426,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                         Ok(result) => result,
                         Err(_) => Err("Регистрация отменена".to_owned()),
                     };
+                    btn.set_sensitive(true);
                     handle_google_outcome(
                         outcome,
                         &pending,
@@ -377,7 +448,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
         let google_code = google_code.clone();
         let error = error.clone();
         let finish = finish.clone();
-        move |_| {
+        move |btn| {
             let (id_token, hash, login_text, email_text) = {
                 let stored = pending.borrow();
                 (
@@ -403,8 +474,10 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                     return;
                 }
             };
+            btn.set_sensitive(false);
             let receiver = api::google_verify(client, login_text, email_text, id_token, hash, code);
             glib::spawn_future_local({
+                let btn = btn.clone();
                 let error = error.clone();
                 let finish = finish.clone();
                 async move {
@@ -413,6 +486,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                         Ok(Err(message)) => error.set_text(&message),
                         Err(_) => error.set_text("Подтверждение отменено"),
                     }
+                    btn.set_sensitive(true);
                 }
             });
         }
@@ -432,14 +506,16 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
         let restore_hint = restore_hint.clone();
         let restore_pending = restore_pending.clone();
         let error = error.clone();
-        move |_| {
+        move |btn| {
             let data = restore_data.text().to_string();
             if data.trim().is_empty() {
                 error.set_text("Введите логин или email");
                 return;
             }
+            btn.set_sensitive(false);
             let receiver = api::restore_password(&state, data.clone());
             glib::spawn_future_local({
+                let btn = btn.clone();
                 let restore_hint = restore_hint.clone();
                 let restore_pending = restore_pending.clone();
                 let error = error.clone();
@@ -456,6 +532,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                         Ok(Err(message)) => error.set_text(&message),
                         Err(_) => {}
                     }
+                    btn.set_sensitive(true);
                 }
             });
         }
@@ -468,7 +545,7 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
         let restore_pending = restore_pending.clone();
         let finish = finish.clone();
         let error = error.clone();
-        move |_| {
+        move |btn| {
             let (data, hash) = restore_pending.borrow().clone();
             if hash.is_empty() {
                 error.set_text("Сначала запросите код");
@@ -480,8 +557,10 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                 return;
             }
             let code = restore_code.text().to_string();
+            btn.set_sensitive(false);
             let receiver = api::restore_verify(&state, data, password, hash, code);
             glib::spawn_future_local({
+                let btn = btn.clone();
                 let finish = finish.clone();
                 let error = error.clone();
                 async move {
@@ -490,12 +569,13 @@ pub fn page(state: &AppState, store: FileTokenStore, on_success: Rc<dyn Fn()>) -
                         Ok(Err(message)) => error.set_text(&message),
                         Err(_) => {}
                     }
+                    btn.set_sensitive(true);
                 }
             });
         }
     });
 
-    container
+    scroller.upcast()
 }
 
 fn handle_google_outcome(

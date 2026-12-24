@@ -7,6 +7,7 @@ use super::{Profile, Release, Type};
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ReleaseResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     pub release: Option<Release>,
 }
@@ -15,8 +16,9 @@ pub struct ReleaseResponse {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ReleaseSearchResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
-    #[serde(alias = "content")]
+    #[serde(alias = "content", default, deserialize_with = "de_default")]
     pub releases: Vec<Release>,
     pub related: Option<serde_json::Value>,
 }
@@ -25,9 +27,16 @@ pub struct ReleaseSearchResponse {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TypeResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
-    #[serde(rename = "popular_type_ids", alias = "popularTypeIds")]
+    #[serde(
+        rename = "popular_type_ids",
+        alias = "popularTypeIds",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub popular_type_ids: Vec<i64>,
+    #[serde(default, deserialize_with = "de_default")]
     pub types: Vec<Type>,
     pub list: Option<Vec<Type>>,
 }
@@ -36,23 +45,39 @@ pub struct TypeResponse {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ConfigUrlsResponse {
-    #[serde(rename = "api_urls")]
+    #[serde(rename = "api_urls", default, deserialize_with = "de_default")]
     pub api_urls: Vec<String>,
-    #[serde(rename = "consent_required")]
+    #[serde(rename = "consent_required", default, deserialize_with = "de_default")]
     pub consent_required: bool,
-    #[serde(rename = "editor_url")]
+    #[serde(rename = "editor_url", default, deserialize_with = "de_default")]
     pub editor_url: String,
-    #[serde(rename = "google_auth_available")]
+    #[serde(
+        rename = "google_auth_available",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub google_auth_available: bool,
-    #[serde(rename = "should_use_mirror_urls")]
+    #[serde(
+        rename = "should_use_mirror_urls",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub should_use_mirror_urls: bool,
-    #[serde(rename = "static_domain")]
+    #[serde(rename = "static_domain", default, deserialize_with = "de_default")]
     pub static_domain: String,
-    #[serde(rename = "telegram_auth_available")]
+    #[serde(
+        rename = "telegram_auth_available",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub telegram_auth_available: bool,
-    #[serde(rename = "vk_auth_available")]
+    #[serde(rename = "vk_auth_available", default, deserialize_with = "de_default")]
     pub vk_auth_available: bool,
-    #[serde(rename = "yandex_auth_available")]
+    #[serde(
+        rename = "yandex_auth_available",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub yandex_auth_available: bool,
 }
 

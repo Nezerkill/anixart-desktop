@@ -1,8 +1,11 @@
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::ApiError;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Путь к файлу токена по умолчанию:
 /// `ANIXART_TOKEN_PATH` → `$XDG_CONFIG_HOME/anixart/token` → `$HOME/.config/anixart/token`.
@@ -18,12 +21,15 @@ pub fn default_token_path() -> Option<PathBuf> {
             return Some(PathBuf::from(config).join("anixart").join("token"));
         }
     }
-    std::env::var("HOME").ok().map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join("anixart")
-            .join("token")
-    })
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("anixart")
+                .join("token")
+        })
 }
 
 /// Абстракция хранения токена сессии.
@@ -61,27 +67,53 @@ impl TokenStore for FileTokenStore {
     fn save(&self, token: &str) -> Result<(), ApiError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if parent.file_name().and_then(|n| n.to_str()) == Some("anixart") {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
-        // Пишем во временный файл с правами 0600 и атомарно переименовываем:
-        // так старый токен никогда не остаётся доступным по 0644.
-        let tmp = self.path.with_extension("tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        // Пишем в новый уникальный временный файл (O_EXCL) с правами 0600 и атомарно переименовываем:
+        // так старый токен никогда не оказывается в 0644 и невозможна подмена симлинком.
+        let pid = std::process::id();
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("token");
+        let parent = self.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let (tmp, mut file) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            }
+            fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
         }
-        let mut file = options.open(&tmp)?;
-        file.write_all(token.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 

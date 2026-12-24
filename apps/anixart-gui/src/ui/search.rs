@@ -50,19 +50,21 @@ fn result_row(release: &Release) -> gtk::ListBoxRow {
     title.set_hexpand(true);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
-    let meta_text = if release.year.is_empty() {
-        format!("★ {:.1}", release.grade)
-    } else {
-        format!("{} · ★ {:.1}", release.year, release.grade)
+    let meta_text = match (release.year.is_empty(), release.grade > 0.0) {
+        (false, true) => format!("{} · ★ {:.1}", release.year, release.grade),
+        (false, false) => release.year.clone(),
+        (true, true) => format!("★ {:.1}", release.grade),
+        (true, false) => String::new(),
     };
-    let meta = gtk::Label::new(Some(&meta_text));
-    meta.add_css_class("caption");
-    meta.add_css_class("dim-label");
-    meta.set_valign(gtk::Align::Center);
-
     let top_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     top_line.append(&title);
-    top_line.append(&meta);
+    if !meta_text.is_empty() {
+        let meta = gtk::Label::new(Some(&meta_text));
+        meta.add_css_class("caption");
+        meta.add_css_class("dim-label");
+        meta.set_valign(gtk::Align::Center);
+        top_line.append(&meta);
+    }
 
     let text_col = gtk::Box::new(gtk::Orientation::Vertical, 4);
     text_col.set_hexpand(true);
@@ -126,7 +128,7 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::MenuButton {
         .build();
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    body.set_width_request(520);
+    body.set_width_request(420);
     body.set_margin_top(8);
     body.set_margin_bottom(8);
     body.set_margin_start(8);
@@ -251,12 +253,15 @@ pub fn button(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::MenuButton {
             let query = entry.text().trim().to_owned();
             let current = generation.get().wrapping_add(1);
             generation.set(current);
+            // Сразу прячем кнопку пагинации, чтобы клик в 280ms окне debounce
+            // не подмешал следующую страницу старого запроса.
+            more.set_visible(false);
+            more.set_sensitive(false);
             if query.chars().count() < 2 {
                 while let Some(child) = list.first_child() {
                     list.remove(&child);
                 }
                 list.set_visible(false);
-                more.set_visible(false);
                 next_page.set(0);
                 active_query.borrow_mut().clear();
                 status.set_text("Введите название (от 2 символов)");

@@ -121,9 +121,16 @@ fn collection_card(collection: &Collection, on_open: &Rc<dyn Fn(i64)>) -> gtk::W
 
 /// Список всех коллекций в виде десктопной сетки карточек с пагинацией.
 pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
+    let refresh = gtk::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Обновить")
+        .valign(gtk::Align::Center)
+        .build();
+
     let create = gtk::Button::with_label("Создать коллекцию");
     create.add_css_class("pill");
     create.add_css_class("suggested-action");
+    create.set_visible(state.is_authed());
 
     let heading = gtk::Label::new(Some("Подборки пользователей"));
     heading.add_css_class("title-4");
@@ -135,6 +142,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     toolbar.set_margin_start(16);
     toolbar.set_margin_end(16);
     toolbar.append(&heading);
+    toolbar.append(&refresh);
     toolbar.append(&create);
 
     let grid = gtk::FlowBox::builder()
@@ -156,6 +164,10 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     let status = gtk::Label::new(None);
     status.add_css_class("dim-label");
     status.set_wrap(true);
+    let retry = gtk::Button::with_label("Повторить");
+    retry.add_css_class("pill");
+    retry.set_halign(gtk::Align::Center);
+    retry.set_visible(false);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     content.set_margin_bottom(24);
@@ -163,6 +175,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     content.append(&grid);
     content.append(&more);
     content.append(&status);
+    content.append(&retry);
     let clamp = adw::Clamp::builder()
         .maximum_size(1080)
         .tightening_threshold(680)
@@ -182,6 +195,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let grid = grid.clone();
         let more = more.clone();
         let status = status.clone();
+        let retry = retry.clone();
         let current_page = current_page.clone();
         let total_pages = total_pages.clone();
         let loading = loading.clone();
@@ -194,6 +208,10 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 while let Some(child) = grid.first_child() {
                     grid.remove(&child);
                 }
+                more.set_visible(false);
+                retry.set_visible(false);
+                status.remove_css_class("error");
+                status.add_css_class("dim-label");
                 status.set_text("Загрузка…");
             }
             more.set_sensitive(false);
@@ -210,6 +228,7 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 let grid = grid.clone();
                 let more = more.clone();
                 let status = status.clone();
+                let retry = retry.clone();
                 let current_page = current_page.clone();
                 let total_pages = total_pages.clone();
                 let loading = loading.clone();
@@ -224,13 +243,24 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                             }
                             more.set_visible(i64::from(page) + 1 < i64::from(total_pages.get()));
                             more.set_sensitive(true);
-                            status.set_text("");
+                            retry.set_visible(false);
+                            if page == 0 && response.content.is_empty() {
+                                status.set_text("Коллекций пока нет");
+                            } else {
+                                status.set_text("");
+                            }
                         }
                         Ok(Err(message)) => {
+                            status.add_css_class("error");
+                            status.remove_css_class("dim-label");
                             status.set_text(&message);
+                            retry.set_visible(page == 0);
                             more.set_sensitive(true);
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            retry.set_visible(page == 0);
+                            more.set_sensitive(true);
+                        }
                     }
                     loading.set(false);
                 }
@@ -238,6 +268,14 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         })
     };
 
+    refresh.connect_clicked({
+        let load = load.clone();
+        move |_| load(0)
+    });
+    retry.connect_clicked({
+        let load = load.clone();
+        move |_| load(0)
+    });
     create.connect_clicked({
         let state = state.clone();
         let load = load.clone();
@@ -256,12 +294,17 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
         let current_page = current_page.clone();
         move |_| load(current_page.get() + 1)
     });
-    let loaded_once = Rc::new(Cell::new(false));
+    let loaded_epoch: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     scroller.connect_map({
+        let state = state.clone();
         let load = load.clone();
-        let loaded_once = loaded_once.clone();
+        let loaded_epoch = loaded_epoch.clone();
+        let create = create.clone();
         move |_| {
-            if !loaded_once.replace(true) {
+            create.set_visible(state.is_authed());
+            let epoch = state.session_epoch();
+            if loaded_epoch.get() != Some(epoch) {
+                loaded_epoch.set(Some(epoch));
                 load(0);
             }
         }
@@ -282,19 +325,32 @@ pub fn detail(state: &AppState, id: i64, on_open_release: Rc<dyn Fn(i64)>) -> ad
     let edit = gtk::Button::with_label("Редактировать");
     edit.add_css_class("pill");
     edit.set_halign(gtk::Align::Start);
+    edit.set_visible(false);
 
     let releases = gtk::ListBox::new();
     releases.set_selection_mode(gtk::SelectionMode::None);
+    releases.add_css_class("boxed-list");
+    releases.set_visible(false);
     releases.connect_row_activated(move |_, row| {
         if let Ok(id) = row.widget_name().parse() {
             on_open_release(id);
         }
     });
 
+    let spinner = gtk::Spinner::new();
+    spinner.set_halign(gtk::Align::Start);
+    spinner.set_visible(false);
+
     let status = gtk::Label::new(None);
     status.set_wrap(true);
     status.set_xalign(0.0);
     status.add_css_class("error");
+    status.set_visible(false);
+
+    let retry = gtk::Button::with_label("Повторить");
+    retry.add_css_class("pill");
+    retry.set_halign(gtk::Align::Start);
+    retry.set_visible(false);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_top(16);
@@ -304,19 +360,29 @@ pub fn detail(state: &AppState, id: i64, on_open_release: Rc<dyn Fn(i64)>) -> ad
     content.append(&title);
     content.append(&description);
     content.append(&edit);
+    content.append(&spinner);
     content.append(&releases);
     content.append(&status);
+    content.append(&retry);
     let page = super::style::detail_page("Коллекция", &content);
 
     let current: Rc<RefCell<Option<Collection>>> = Rc::new(RefCell::new(None));
     let load: Rc<dyn Fn()> = {
         let state = state.clone();
+        let page = page.clone();
         let title = title.clone();
         let description = description.clone();
+        let edit = edit.clone();
         let releases = releases.clone();
+        let spinner = spinner.clone();
         let status = status.clone();
+        let retry = retry.clone();
         let current = current.clone();
         Rc::new(move || {
+            retry.set_visible(false);
+            status.set_visible(false);
+            spinner.set_visible(true);
+            spinner.start();
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
@@ -330,23 +396,40 @@ pub fn detail(state: &AppState, id: i64, on_open_release: Rc<dyn Fn(i64)>) -> ad
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let state = state.clone();
+                let page = page.clone();
                 let title = title.clone();
                 let description = description.clone();
+                let edit = edit.clone();
                 let releases = releases.clone();
+                let spinner = spinner.clone();
                 let status = status.clone();
+                let retry = retry.clone();
                 let current = current.clone();
                 async move {
+                    spinner.stop();
+                    spinner.set_visible(false);
                     match receiver.recv().await {
                         Ok(Ok(response)) => match response.collection {
                             Some(collection) => {
+                                page.set_title(&collection.title);
                                 title.set_text(&collection.title);
                                 description.set_text(&collection.description);
+                                let is_owner = state.profile_id().is_some_and(|me| {
+                                    collection.creator.as_ref().is_some_and(|c| c.id == me)
+                                });
+                                edit.set_visible(is_owner);
                                 while let Some(child) = releases.first_child() {
                                     releases.remove(&child);
                                 }
                                 for release in &collection.releases {
                                     let row = gtk::ListBoxRow::new();
-                                    let label = gtk::Label::new(Some(release.title_ru.as_str()));
+                                    let name = if release.title_ru.trim().is_empty() {
+                                        release.title_original.as_str()
+                                    } else {
+                                        release.title_ru.as_str()
+                                    };
+                                    let label = gtk::Label::new(Some(name));
                                     label.set_xalign(0.0);
                                     label.set_margin_top(6);
                                     label.set_margin_bottom(6);
@@ -356,18 +439,36 @@ pub fn detail(state: &AppState, id: i64, on_open_release: Rc<dyn Fn(i64)>) -> ad
                                     row.set_widget_name(&release.id.to_string());
                                     releases.append(&row);
                                 }
+                                releases.set_visible(!collection.releases.is_empty());
                                 *current.borrow_mut() = Some(collection);
                                 status.set_text("");
+                                status.set_visible(false);
                             }
-                            None => title.set_text("Коллекция недоступна"),
+                            None => {
+                                edit.set_visible(false);
+                                title.set_text("Коллекция недоступна");
+                            }
                         },
-                        Ok(Err(message)) => status.set_text(&message),
-                        Err(_) => {}
+                        Ok(Err(message)) => {
+                            status.set_text(&message);
+                            status.set_visible(true);
+                            retry.set_visible(true);
+                        }
+                        Err(_) => {
+                            status.set_text("Загрузка отменена");
+                            status.set_visible(true);
+                            retry.set_visible(true);
+                        }
                     }
                 }
             });
         })
     };
+
+    retry.connect_clicked({
+        let load = load.clone();
+        move |_| load()
+    });
 
     edit.connect_clicked({
         let state = state.clone();
@@ -467,12 +568,14 @@ pub fn editor(
         let description = description.clone();
         let releases = releases.clone();
         let private = private.clone();
-        move |_| {
+        move |btn| {
             let title_text = title.text().to_string();
             if title_text.trim().is_empty() {
                 error.set_text("Введите название");
                 return;
             }
+            btn.set_sensitive(false);
+            error.set_text("");
             let release_ids: Vec<i64> = releases
                 .text()
                 .split(',')
@@ -501,6 +604,7 @@ pub fn editor(
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let btn = btn.clone();
                 let dialog = dialog.clone();
                 let on_saved = on_saved.clone();
                 let error = error.clone();
@@ -510,8 +614,11 @@ pub fn editor(
                             dialog.close();
                             on_saved();
                         }
-                        Ok(Err(message)) => error.set_text(&message),
-                        Err(_) => {}
+                        Ok(Err(message)) => {
+                            btn.set_sensitive(true);
+                            error.set_text(&message);
+                        }
+                        Err(_) => btn.set_sensitive(true),
                     }
                 }
             });

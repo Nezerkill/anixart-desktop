@@ -1,12 +1,6 @@
 use serde::Deserialize;
 
-fn de_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
+use super::de_default;
 
 /// Общий конверт ответа AnixArt API: поле `code` (0 успех, 1 ошибка, 402 бан, 403 перманентный бан).
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -40,11 +34,12 @@ impl Response {
 
 /// Постраничный ответ: конверт плюс `content` и счётчики пагинации.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub struct PageableResponse<T> {
     #[serde(default)]
     #[serde(deserialize_with = "de_default")]
     pub code: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_default")]
     pub content: Vec<T>,
     #[serde(default)]
     #[serde(deserialize_with = "de_default")]

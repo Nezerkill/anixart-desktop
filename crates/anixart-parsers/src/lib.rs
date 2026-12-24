@@ -90,10 +90,22 @@ pub fn kind_for(host: &str) -> Option<Kind> {
     })
 }
 
+/// Нормализует protocol-relative URL (`//host/...` → `https://host/...`).
+#[must_use]
+pub fn normalize_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Парсер для URL или `None`, если хост неизвестен (тогда открывается WebView).
 #[must_use]
 pub fn parser_for(url: &str) -> Option<Box<dyn Parser>> {
-    let host = Url::parse(url).ok()?.host_str()?.to_owned();
+    let normalized = normalize_url(url);
+    let host = Url::parse(&normalized).ok()?.host_str()?.to_owned();
     let kind = kind_for(&host)?;
     Some(Box::new(HostParser { kind }))
 }
@@ -105,6 +117,8 @@ struct HostParser {
 #[async_trait]
 impl Parser for HostParser {
     async fn parse(&self, url: &str, http: &Http) -> Result<ParsedVideo, ParserError> {
+        let normalized = normalize_url(url);
+        let url = normalized.as_str();
         match self.kind {
             Kind::Kodik => crate::kodik::parse(url, http).await,
             Kind::Sibnet => crate::sibnet::parse(url, http).await,

@@ -13,19 +13,23 @@ pub struct Http {
     no_redirect: Client,
 }
 
+fn safe_url_label(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
 impl Http {
     pub fn new() -> Result<Self, ParserError> {
         let client = Client::builder()
             .user_agent(BROWSER_USER_AGENT)
             .timeout(std::time::Duration::from_secs(20))
             .build()
-            .map_err(|error| ParserError::Http(error.to_string()))?;
+            .map_err(|error| ParserError::Http(error.without_url().to_string()))?;
         let no_redirect = Client::builder()
             .user_agent(BROWSER_USER_AGENT)
             .timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|error| ParserError::Http(error.to_string()))?;
+            .map_err(|error| ParserError::Http(error.without_url().to_string()))?;
         Ok(Self {
             client,
             no_redirect,
@@ -48,17 +52,18 @@ impl Http {
         let response = request
             .send()
             .await
-            .map_err(|error| ParserError::Http(error.to_string()))?;
+            .map_err(|error| ParserError::Http(error.without_url().to_string()))?;
         if !response.status().is_success() {
             return Err(ParserError::Http(format!(
-                "HTTP {} для {url}",
-                response.status()
+                "HTTP {} для {}",
+                response.status(),
+                safe_url_label(url)
             )));
         }
         response
             .text()
             .await
-            .map_err(|error| ParserError::Http(error.to_string()))
+            .map_err(|error| ParserError::Http(error.without_url().to_string()))
     }
 
     /// GET с сохранением `Set-Cookie` из ответа.
@@ -71,12 +76,19 @@ impl Http {
             .get(url)
             .send()
             .await
-            .map_err(|error| ParserError::Http(error.to_string()))?;
+            .map_err(|error| ParserError::Http(error.without_url().to_string()))?;
+        if !response.status().is_success() {
+            return Err(ParserError::Http(format!(
+                "HTTP {} для {}",
+                response.status(),
+                safe_url_label(url)
+            )));
+        }
         let cookie = cookie_from_headers(response.headers());
         let text = response
             .text()
             .await
-            .map_err(|error| ParserError::Http(error.to_string()))?;
+            .map_err(|error| ParserError::Http(error.without_url().to_string()))?;
         Ok((text, cookie))
     }
 
@@ -85,20 +97,27 @@ impl Http {
         serde_json::from_str(&text).map_err(|_| ParserError::Extract("ожидался JSON"))
     }
 
-    /// Запрос без follow-redirects: возвращает заголовок `Location`.
+    /// HEAD-запрос без follow-redirects: возвращает заголовок `Location`.
     pub async fn head_location(
         &self,
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<Option<String>, ParserError> {
-        let mut request = self.no_redirect.get(url);
+        let mut request = self.no_redirect.head(url);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
         let response = request
             .send()
             .await
-            .map_err(|error| ParserError::Http(error.to_string()))?;
+            .map_err(|error| ParserError::Http(error.without_url().to_string()))?;
+        let status = response.status();
+        if status.is_client_error() || status.is_server_error() {
+            return Err(ParserError::Http(format!(
+                "HTTP {status} для {}",
+                safe_url_label(url)
+            )));
+        }
         Ok(response
             .headers()
             .get(reqwest::header::LOCATION)

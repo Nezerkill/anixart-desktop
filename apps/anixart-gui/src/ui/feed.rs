@@ -99,9 +99,11 @@ fn article_card(article: &Article, on_open: &Rc<dyn Fn(i64)>) -> gtk::Widget {
 
     let avatar = adw::Avatar::new(38, Some(&primary_name), true);
     if let Some(url) = avatar_url {
-        let av = avatar.clone();
-        images::load_texture(url, 38, 38, move |texture| {
-            av.set_custom_image(Some(&texture));
+        let weak = avatar.downgrade();
+        images::load_texture(url, 76, 76, move |texture| {
+            if let Some(av) = weak.upgrade() {
+                av.set_custom_image(Some(&texture));
+            }
         });
     }
 
@@ -168,12 +170,13 @@ fn article_card(article: &Article, on_open: &Rc<dyn Fn(i64)>) -> gtk::Widget {
     let stats_box = gtk::Box::new(gtk::Orientation::Horizontal, 14);
     stats_box.set_hexpand(true);
     stats_box.set_valign(gtk::Align::Center);
-    for (icon_name, value) in [
-        ("emblem-favorite-symbolic", i64::from(article.vote_count)),
-        ("mail-reply-sender-symbolic", article.comment_count),
-        ("media-playlist-repeat-symbolic", article.repost_count),
+    for (icon_name, value, tooltip) in [
+        ("emblem-favorite-symbolic", i64::from(article.vote_count), "Нравится"),
+        ("mail-reply-sender-symbolic", article.comment_count, "Комментарии"),
+        ("media-playlist-repeat-symbolic", article.repost_count, "Репосты"),
     ] {
         let item = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        item.set_tooltip_text(Some(tooltip));
         let icon = gtk::Image::from_icon_name(icon_name);
         icon.set_pixel_size(14);
         icon.add_css_class("dim-label");
@@ -203,7 +206,7 @@ fn article_card(article: &Article, on_open: &Rc<dyn Fn(i64)>) -> gtk::Widget {
     card.upcast()
 }
 
-fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
+fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> (gtk::Widget, Rc<dyn Fn()>) {
     let cards = gtk::Box::new(gtk::Orientation::Vertical, 12);
     cards.set_margin_start(16);
     cards.set_margin_end(16);
@@ -220,11 +223,17 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     status.set_wrap(true);
     status.set_margin_top(12);
 
+    let retry = gtk::Button::with_label("Повторить");
+    retry.add_css_class("pill");
+    retry.set_halign(gtk::Align::Center);
+    retry.set_visible(false);
+
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_margin_bottom(24);
     content.append(&cards);
     content.append(&more);
     content.append(&status);
+    content.append(&retry);
 
     let clamp = adw::Clamp::builder()
         .maximum_size(760)
@@ -239,26 +248,56 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     let current_page = Rc::new(Cell::new(0u32));
     let total_pages = Rc::new(Cell::new(0i32));
     let loading = Rc::new(Cell::new(false));
+    let load_gen = Rc::new(Cell::new(0u64));
+    let loaded_epoch: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
 
     let load: Rc<dyn Fn(u32)> = {
         let state = state.clone();
         let cards = cards.clone();
         let more = more.clone();
         let status = status.clone();
+        let retry = retry.clone();
         let current_page = current_page.clone();
         let total_pages = total_pages.clone();
         let loading = loading.clone();
+        let load_gen = load_gen.clone();
+        let loaded_epoch = loaded_epoch.clone();
         let on_open = on_open.clone();
         Rc::new(move |page: u32| {
-            if loading.replace(true) {
-                return;
-            }
-            if page == 0 {
+            if matches!(kind, Kind::My) && !state.is_authed() {
+                load_gen.set(load_gen.get().wrapping_add(1));
                 while let Some(child) = cards.first_child() {
                     cards.remove(&child);
                 }
-                status.set_text("Загрузка…");
+                more.set_visible(false);
+                retry.set_visible(false);
+                status.remove_css_class("error");
+                status.add_css_class("dim-label");
+                status.set_text("Войдите в аккаунт, чтобы видеть персональную ленту");
+                loading.set(false);
+                loaded_epoch.set(Some(state.session_epoch()));
+                return;
             }
+            if page != 0 && loading.get() {
+                return;
+            }
+            let expected_gen = if page == 0 {
+                let next = load_gen.get().wrapping_add(1);
+                load_gen.set(next);
+                while let Some(child) = cards.first_child() {
+                    cards.remove(&child);
+                }
+                more.set_visible(false);
+                retry.set_visible(false);
+                status.remove_css_class("error");
+                status.add_css_class("dim-label");
+                status.set_text("Загрузка…");
+                next
+            } else {
+                load_gen.get()
+            };
+            let epoch = state.session_epoch();
+            loading.set(true);
             more.set_sensitive(false);
             let client = state.client();
             let (sender, receiver) = async_channel::bounded(1);
@@ -270,16 +309,26 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                 let _ = sender.send(result).await;
             });
             glib::spawn_future_local({
+                let state = state.clone();
                 let cards = cards.clone();
                 let more = more.clone();
                 let status = status.clone();
+                let retry = retry.clone();
                 let current_page = current_page.clone();
                 let total_pages = total_pages.clone();
                 let loading = loading.clone();
+                let load_gen = load_gen.clone();
+                let loaded_epoch = loaded_epoch.clone();
                 let on_open = on_open.clone();
                 async move {
-                    match receiver.recv().await {
+                    let received = receiver.recv().await;
+                    if load_gen.get() != expected_gen || state.session_epoch() != epoch {
+                        return;
+                    }
+                    loading.set(false);
+                    match received {
                         Ok(Ok(response)) => {
+                            loaded_epoch.set(Some(epoch));
                             current_page.set(page);
                             total_pages.set(response.total_page_count);
                             for article in &response.content {
@@ -288,6 +337,7 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                             let has_more = i64::from(page) + 1 < i64::from(total_pages.get());
                             more.set_visible(has_more);
                             more.set_sensitive(true);
+                            retry.set_visible(false);
                             if page == 0 && response.content.is_empty() {
                                 status.set_text("Записей пока нет");
                             } else {
@@ -295,34 +345,51 @@ fn tab(state: &AppState, kind: Kind, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
                             }
                         }
                         Ok(Err(message)) => {
+                            if page == 0 {
+                                loaded_epoch.set(None);
+                            }
+                            status.add_css_class("error");
+                            status.remove_css_class("dim-label");
                             status.set_text(&message);
+                            retry.set_visible(page == 0);
                             more.set_sensitive(true);
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            if page == 0 {
+                                loaded_epoch.set(None);
+                                retry.set_visible(true);
+                            }
+                            more.set_sensitive(true);
+                        }
                     }
-                    loading.set(false);
                 }
             });
         })
     };
 
+    retry.connect_clicked({
+        let load = load.clone();
+        move |_| load(0)
+    });
     more.connect_clicked({
         let load = load.clone();
         let current_page = current_page.clone();
         move |_| load(current_page.get() + 1)
     });
-    let loaded_once = Rc::new(Cell::new(false));
     scroller.connect_map({
+        let state = state.clone();
         let load = load.clone();
-        let loaded_once = loaded_once.clone();
+        let loaded_epoch = loaded_epoch.clone();
         move |_| {
-            if !loaded_once.replace(true) {
+            let epoch = state.session_epoch();
+            if loaded_epoch.get() != Some(epoch) {
                 load(0);
             }
         }
     });
 
-    scroller.upcast()
+    let reload: Rc<dyn Fn()> = Rc::new(move || load(0));
+    (scroller.upcast(), reload)
 }
 
 /// Вкладка «Лента»: персональная и глобальная лента статей.
@@ -330,15 +397,34 @@ pub fn page(state: &AppState, on_open: Rc<dyn Fn(i64)>) -> gtk::Widget {
     let stack = gtk::Stack::new();
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(140);
-    stack.add_named(&tab(state, Kind::My, on_open.clone()), Some("my"));
-    stack.add_named(&tab(state, Kind::Latest, on_open), Some("latest"));
+    let (my_w, reload_my) = tab(state, Kind::My, on_open.clone());
+    let (latest_w, reload_latest) = tab(state, Kind::Latest, on_open);
+    stack.add_named(&my_w, Some("my"));
+    stack.add_named(&latest_w, Some("latest"));
 
     let switcher = style::segmented_switcher(&stack, &[("my", "Моя лента"), ("latest", "Последнее")]);
-    switcher.set_margin_top(12);
-    switcher.set_margin_bottom(8);
+    let refresh = gtk::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Обновить ленту")
+        .valign(gtk::Align::Center)
+        .build();
+    refresh.connect_clicked({
+        let stack = stack.clone();
+        move |_| match stack.visible_child_name().as_deref() {
+            Some("latest") => reload_latest(),
+            _ => reload_my(),
+        }
+    });
+
+    let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    top_bar.set_halign(gtk::Align::Center);
+    top_bar.set_margin_top(12);
+    top_bar.set_margin_bottom(8);
+    top_bar.append(&switcher);
+    top_bar.append(&refresh);
 
     let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    container.append(&switcher);
+    container.append(&top_bar);
     container.append(&stack);
     container.upcast()
 }

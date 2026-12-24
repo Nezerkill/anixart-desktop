@@ -16,6 +16,12 @@ extern "C" {
     fn mpv_set_option_string(ctx: *mut c_void, name: *const c_char, data: *const c_char) -> c_int;
     fn mpv_set_property_string(ctx: *mut c_void, name: *const c_char, data: *const c_char)
         -> c_int;
+    fn mpv_set_property(
+        ctx: *mut c_void,
+        name: *const c_char,
+        format: c_int,
+        data: *mut c_void,
+    ) -> c_int;
     fn mpv_command(ctx: *mut c_void, args: *const *const c_char) -> c_int;
     fn mpv_terminate_destroy(ctx: *mut c_void);
     fn mpv_get_property_string(ctx: *mut c_void, name: *const c_char) -> *mut c_char;
@@ -53,6 +59,29 @@ struct MpvOpenglFbo {
 struct MpvRenderParam {
     type_: c_int,
     data: *mut c_void,
+}
+
+const MPV_FORMAT_STRING: c_int = 1;
+const MPV_FORMAT_NODE: c_int = 6;
+const MPV_FORMAT_NODE_ARRAY: c_int = 7;
+
+#[repr(C)]
+union MpvNodeValue {
+    string: *mut c_char,
+    list: *mut MpvNodeList,
+}
+
+#[repr(C)]
+struct MpvNode {
+    u: MpvNodeValue,
+    format: c_int,
+}
+
+#[repr(C)]
+struct MpvNodeList {
+    num: c_int,
+    values: *mut MpvNode,
+    keys: *mut *mut c_char,
 }
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
@@ -133,12 +162,13 @@ pub struct PlayOptions {
     pub cookie: Option<String>,
     pub referer: Option<String>,
     pub start_seconds: Option<f64>,
+    pub is_local: bool,
 }
 
 struct MpvPlayer {
     mpv: *mut c_void,
     render: *mut c_void,
-    update: Option<Box<UpdateContext>>,
+    update: *mut UpdateContext,
 }
 
 impl MpvPlayer {
@@ -174,17 +204,80 @@ impl MpvPlayer {
         }
     }
 
+    fn set_string_list_property(&self, name: &str, items: &[String]) -> Result<(), String> {
+        let name_c = CString::new(name).map_err(|error| error.to_string())?;
+        let c_strings: Vec<CString> = items
+            .iter()
+            .map(|s| CString::new(s.as_str()).map_err(|error| error.to_string()))
+            .collect::<Result<_, _>>()?;
+        let mut nodes: Vec<MpvNode> = c_strings
+            .iter()
+            .map(|s| MpvNode {
+                u: MpvNodeValue {
+                    string: s.as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            })
+            .collect();
+        let mut list = MpvNodeList {
+            num: c_int::try_from(nodes.len()).unwrap_or(0),
+            values: if nodes.is_empty() {
+                ptr::null_mut()
+            } else {
+                nodes.as_mut_ptr()
+            },
+            keys: ptr::null_mut(),
+        };
+        let mut root = MpvNode {
+            u: MpvNodeValue { list: &mut list },
+            format: MPV_FORMAT_NODE_ARRAY,
+        };
+        let result = unsafe {
+            mpv_set_property(
+                self.mpv,
+                name_c.as_ptr(),
+                MPV_FORMAT_NODE,
+                &mut root as *mut MpvNode as *mut c_void,
+            )
+        };
+        if result < 0 {
+            Err(format!("mpv_set_property({name}): {result}"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn load_media(&self, url: &str, options: &PlayOptions) -> Result<(), String> {
-        let referer = options.referer.as_deref().unwrap_or("");
-        let _ = self.set_property("referrer", referer);
-        match options.cookie.as_deref().filter(|value| !value.is_empty()) {
-            Some(cookie) => {
-                let _ = self.set_property("http-header-fields", &format!("Cookie: {cookie}"));
+        let clean_header = |val: &str| -> String {
+            val.chars().filter(|&c| c != '\r' && c != '\n').collect()
+        };
+        if options.is_local {
+            let path = std::path::Path::new(url);
+            if !path.is_file() {
+                return Err("Локальный видеофайл не найден на диске".to_owned());
             }
-            None => {
-                let _ = self.set_property("http-header-fields", "");
+        } else {
+            let valid_http = url::Url::parse(url)
+                .ok()
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+            if !valid_http {
+                return Err("Неподдерживаемая схема видеопотока".to_owned());
             }
         }
+        let referer = options
+            .referer
+            .as_deref()
+            .map(clean_header)
+            .unwrap_or_default();
+        let _ = self.set_property("referrer", &referer);
+        let headers: Vec<String> = options
+            .cookie
+            .as_deref()
+            .map(clean_header)
+            .filter(|value| !value.is_empty())
+            .map(|cookie| vec![format!("Cookie: {cookie}")])
+            .unwrap_or_default();
+        let _ = self.set_string_list_property("http-header-fields", &headers);
         match options.start_seconds {
             Some(seconds) => {
                 if seconds > 1.0 {
@@ -251,7 +344,12 @@ impl MpvPlayer {
             }
             self.mpv = ptr::null_mut();
         }
-        self.update = None;
+        if !self.update.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.update));
+            }
+            self.update = ptr::null_mut();
+        }
     }
 }
 
@@ -262,10 +360,13 @@ impl Drop for MpvPlayer {
                 mpv_render_context_set_update_callback(self.render, None, ptr::null_mut());
             }
             // Если Drop вызван без unrealize (нет активного GL-контекста), намеренно
-            // не освобождаем Box<UpdateContext>, чтобы исключить UAF из потока libmpv.
-            if let Some(boxed) = self.update.take() {
-                let _ = Box::into_raw(boxed);
+            // не освобождаем UpdateContext, чтобы исключить UAF из потока libmpv.
+            self.update = ptr::null_mut();
+        } else if !self.update.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.update));
             }
+            self.update = ptr::null_mut();
         }
     }
 }
@@ -722,8 +823,6 @@ unsafe fn create_player(
     update_sender: async_channel::Sender<()>,
     counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<MpvPlayer, String> {
-    // GTK выставляет локаль из окружения, а libmpv работает только с LC_NUMERIC=C.
-    libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
     let mpv = mpv_create();
     if mpv.is_null() {
         return Err("не удалось создать mpv".to_owned());
@@ -759,11 +858,10 @@ unsafe fn create_player(
         return Err("mpv: initialize failed".to_owned());
     }
 
-    let update = Box::new(UpdateContext {
+    let update_ptr = Box::into_raw(Box::new(UpdateContext {
         sender: update_sender,
         counter,
-    });
-    let update_ptr: *mut UpdateContext = &*update as *const _ as *mut _;
+    }));
 
     let mut init = MpvOpenglInitParams {
         get_proc_address: Some(get_proc_address),
@@ -786,6 +884,7 @@ unsafe fn create_player(
     ];
     let mut render: *mut c_void = ptr::null_mut();
     if mpv_render_context_create(&mut render, mpv, params.as_mut_ptr()) < 0 {
+        drop(Box::from_raw(update_ptr));
         mpv_terminate_destroy(mpv);
         return Err("mpv: не удалось создать render context".to_owned());
     }
@@ -793,7 +892,7 @@ unsafe fn create_player(
     let created = MpvPlayer {
         mpv,
         render,
-        update: Some(update),
+        update: update_ptr,
     };
     mpv_render_context_set_update_callback(
         render,
@@ -810,6 +909,7 @@ mod tests {
     #[test]
     fn mpv_core_is_available() {
         unsafe {
+            libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
             let handle = mpv_create();
             assert!(!handle.is_null(), "mpv_create вернул null");
             let result = mpv_initialize(handle);

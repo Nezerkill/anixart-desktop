@@ -22,7 +22,8 @@ nix build
 ## Неочевидные ограничения (грабли)
 
 - **GTK4 + libmpv + Wayland/Hyprland:**
-  - Перед `mpv_create` обязательно выставляется `LC_NUMERIC=C` (GTK меняет локаль, `libmpv` требует `C`).
+  - `APP_ID` приложения — `com.swiftsoft.anixartd` (десктоп-файл `com.swiftsoft.anixartd.desktop`).
+  - В `main()` до запуска потоков и GTK вызываются `gtk_disable_setlocale()` + `setlocale(LC_ALL, "")` + `setlocale(LC_NUMERIC, "C")` (GTK меняет локаль, `libmpv` требует `LC_NUMERIC=C`, а `setlocale` небезопасна при активных потоках).
   - Рендерер GTK — `GSK_RENDERER=gl` для совместимости с `GtkGLArea` / `libmpv` на `amdgpu`.
   - Полноэкранные чёрные вспышки на Hyprland вызывались `render.direct_scanout = 1` на хосте (должно оставаться `2` / `auto`), а не багом в `mpv.rs` — при графических багах сначала проверять симптомы и настройки композитора.
   - Кеш GLSL-шейдеров апскейлинга лежит в `~/.cache/anixart/shaders/`.

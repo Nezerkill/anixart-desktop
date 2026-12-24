@@ -328,7 +328,13 @@ fn write_shader(dir: &Path, name: &str, source: &str) -> Result<PathBuf, String>
         .map(|existing| existing != source)
         .unwrap_or(true);
     if needs_write {
-        std::fs::write(&path, source).map_err(|e| format!("не удалось записать шейдер: {e}"))?;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.tmp.{}.{n}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, source).and_then(|()| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("не удалось записать шейдер: {err}"));
+        }
     }
     Ok(path)
 }

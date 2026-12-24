@@ -8,7 +8,7 @@ use crate::{ParsedVideo, ParserError, Stream};
 /// `(id, p)` из ссылки RuTube.
 #[must_use]
 pub fn video_id(url: &str) -> Option<(String, Option<String>)> {
-    let private = Regex::new(r"rutube\.ru/video/private/([a-f0-9]{32})(?:\?p=([^&]+))?")
+    let private = Regex::new(r"rutube\.ru/video/private/([a-f0-9]{32})/?(?:\?p=([^&]+))?")
         .expect("валидная регулярка");
     if let Some(captures) = private.captures(url) {
         return Some((
@@ -87,12 +87,19 @@ pub fn parse_m3u8(text: &str) -> Vec<Stream> {
 
 pub async fn parse(url: &str, http: &Http) -> Result<ParsedVideo, ParserError> {
     let (id, p) = video_id(url).ok_or(ParserError::Extract("rutube: нет id видео"))?;
-    let mut api = format!("https://rutube.ru/api/play/options/{id}/?no_404=true&referer&pver=v2");
-    if let Some(p) = p {
-        api.push_str(&format!("&p={p}"));
+    let mut api = Url::parse(&format!("https://rutube.ru/api/play/options/{id}/"))
+        .map_err(|_| ParserError::Extract("rutube: невалидный URL"))?;
+    {
+        let mut pairs = api.query_pairs_mut();
+        pairs.append_pair("no_404", "true");
+        pairs.append_pair("referer", "");
+        pairs.append_pair("pver", "v2");
+        if let Some(p) = p {
+            pairs.append_pair("p", &p);
+        }
     }
     let text = http
-        .get_text_with(&api, &[("Referer", "https://rutube.ru/")])
+        .get_text_with(api.as_str(), &[("Referer", "https://rutube.ru/")])
         .await?;
     if text.is_empty() {
         return Err(ParserError::Extract("rutube: пустой ответ"));

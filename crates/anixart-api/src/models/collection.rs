@@ -20,7 +20,13 @@ pub struct Collection {
     pub comment_count: i64,
     #[serde(rename = "creation_date", default, deserialize_with = "de_default")]
     pub creation_date: i64,
-    #[serde(rename = "favorites_count", default, deserialize_with = "de_default")]
+    #[serde(
+        rename = "favorites_count",
+        alias = "favorite_count",
+        alias = "favoriteCount",
+        default,
+        deserialize_with = "de_default"
+    )]
     pub favorites_count: i32,
     #[serde(rename = "last_update_date", default, deserialize_with = "de_default")]
     pub last_update_date: i64,
@@ -36,17 +42,18 @@ pub struct Collection {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct CollectionResponse {
+    #[serde(default, deserialize_with = "de_default")]
     pub code: i32,
     pub collection: Option<Collection>,
-    #[serde(rename = "completed_count")]
+    #[serde(rename = "completed_count", default, deserialize_with = "de_default")]
     pub completed_count: i64,
-    #[serde(rename = "dropped_count")]
+    #[serde(rename = "dropped_count", default, deserialize_with = "de_default")]
     pub dropped_count: i64,
-    #[serde(rename = "hold_on_count")]
+    #[serde(rename = "hold_on_count", default, deserialize_with = "de_default")]
     pub hold_on_count: i64,
-    #[serde(rename = "plan_count")]
+    #[serde(rename = "plan_count", default, deserialize_with = "de_default")]
     pub plan_count: i64,
-    #[serde(rename = "watching_count")]
+    #[serde(rename = "watching_count", default, deserialize_with = "de_default")]
     pub watching_count: i64,
 }
 

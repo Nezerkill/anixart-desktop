@@ -8,6 +8,7 @@ use libadwaita as adw;
 
 use crate::downloads::DownloadQuality;
 use crate::theme::{self, AppTheme, MATUGEN_SCHEMES};
+use crate::ui::style;
 use crate::upscale::UpscaleMode;
 use crate::{config, runtime, state::AppState};
 
@@ -64,24 +65,53 @@ pub fn page(
     let saved_bundle = theme::load_matugen_bundle();
     let manual_wallpaper = Rc::new(Cell::new(false));
     let selected_wallpaper: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(
-        theme::detect_current_wallpaper().or_else(|| {
-            saved_bundle
-                .as_ref()
-                .map(|b| PathBuf::from(&b.wallpaper))
-                .filter(|p| p.is_file())
-        }),
+        saved_bundle
+            .as_ref()
+            .map(|b| PathBuf::from(&b.wallpaper))
+            .filter(|p| p.is_file()),
     ));
 
     let wallpaper_subtitle = selected_wallpaper
         .borrow()
         .as_ref()
         .map(|p| format!("Текущие обои: {}", short_filename(p)))
-        .unwrap_or_else(|| "Обои не обнаружены автоматически — выберите файл вручную".to_owned());
+        .unwrap_or_else(|| "Поиск текущих обоев…".to_owned());
 
     let matugen_row = adw::ActionRow::builder()
         .title("Тема из текущих обоев (Matugen)")
         .subtitle(&wallpaper_subtitle)
+        .use_markup(false)
         .build();
+
+    // Асинхронно определяем текущие обои, чтобы не блокировать поток GTK при открытии настроек.
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::spawn(async move {
+            let detected = tokio::task::spawn_blocking(theme::detect_current_wallpaper)
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.send(detected).await;
+        });
+        let selected_wallpaper = selected_wallpaper.clone();
+        let manual_wallpaper = manual_wallpaper.clone();
+        let matugen_row = matugen_row.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(detected) = rx.recv().await {
+                if manual_wallpaper.get() {
+                    return;
+                }
+                if let Some(path) = detected {
+                    matugen_row.set_subtitle(&format!("Текущие обои: {}", short_filename(&path)));
+                    *selected_wallpaper.borrow_mut() = Some(path);
+                } else if selected_wallpaper.borrow().is_none() {
+                    matugen_row.set_subtitle(
+                        "Обои не обнаружены автоматически — выберите файл вручную",
+                    );
+                }
+            }
+        });
+    }
 
     let pick_btn = gtk::Button::builder()
         .icon_name("folder-pictures-symbolic")
@@ -155,37 +185,32 @@ pub fn page(
         let theme_row = theme_row.clone();
         let syncing_theme = syncing_theme.clone();
         move |btn| {
-            // Если пользователь не выбирал файл вручную — каждый раз подхватываем актуальные обои.
-            let wallpaper = if manual_wallpaper.get() {
-                selected_wallpaper
-                    .borrow()
-                    .clone()
-                    .filter(|p| p.is_file())
-                    .or_else(theme::detect_current_wallpaper)
-            } else {
-                theme::detect_current_wallpaper()
-                    .or_else(|| selected_wallpaper.borrow().clone().filter(|p| p.is_file()))
-            };
-            let Some(wallpaper) = wallpaper else {
-                matugen_row.set_subtitle("Не удалось найти обои — нажмите на иконку папки слева");
-                return;
-            };
-            *selected_wallpaper.borrow_mut() = Some(wallpaper.clone());
-
+            let manual = manual_wallpaper.get();
+            let cached = selected_wallpaper.borrow().clone();
             let scheme_idx = (scheme_row.selected() as usize).min(MATUGEN_SCHEMES.len() - 1);
             let scheme = MATUGEN_SCHEMES[scheme_idx].0.to_owned();
             let prefer_light = AppTheme::from_index(theme_row.selected()).is_light_preference();
 
             btn.set_sensitive(false);
-            matugen_row.set_subtitle(&format!(
-                "Генерация палитры из {}…",
-                short_filename(&wallpaper)
-            ));
+            matugen_row.set_subtitle("Определение обоев и генерация палитры…");
 
             let (sender, receiver) = async_channel::bounded(1);
             runtime::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    theme::generate_with_matugen(&wallpaper, &scheme)
+                    let wallpaper = if manual {
+                        cached
+                            .filter(|p| p.is_file())
+                            .or_else(theme::detect_current_wallpaper)
+                    } else {
+                        theme::detect_current_wallpaper()
+                            .or_else(|| cached.filter(|p| p.is_file()))
+                    };
+                    let Some(wallpaper) = wallpaper else {
+                        return Err(
+                            "Не удалось найти обои — нажмите на иконку папки слева".to_owned(),
+                        );
+                    };
+                    theme::generate_with_matugen(&wallpaper, &scheme).map(|b| (wallpaper, b))
                 })
                 .await
                 .map_err(|e| format!("ошибка фоновой задачи: {e}"))
@@ -198,9 +223,11 @@ pub fn page(
                 let matugen_row = matugen_row.clone();
                 let theme_row = theme_row.clone();
                 let syncing_theme = syncing_theme.clone();
+                let selected_wallpaper = selected_wallpaper.clone();
                 async move {
                     match receiver.recv().await {
-                        Ok(Ok(bundle)) => {
+                        Ok(Ok((wallpaper, bundle))) => {
+                            *selected_wallpaper.borrow_mut() = Some(wallpaper);
                             let target = if prefer_light {
                                 AppTheme::MatugenLight
                             } else {
@@ -323,6 +350,7 @@ pub fn page(
     let dir_row = adw::ActionRow::builder()
         .title("Папка для сохранения")
         .subtitle(state.download_dir().to_string_lossy())
+        .use_markup(false)
         .build();
 
     let open_dl_btn = gtk::Button::builder()
@@ -336,7 +364,7 @@ pub fn page(
         move |_| {
             let dir = state.download_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+            let _ = style::open_local_dir(&dir);
         }
     });
 
@@ -404,8 +432,13 @@ pub fn page(
             let trimmed = raw.trim();
             match url::Url::parse(trimmed) {
                 Ok(parsed)
-                    if matches!(parsed.scheme(), "http" | "https")
-                        && parsed.host_str().is_some() =>
+                    if parsed.host_str().is_some()
+                        && (parsed.scheme() == "https"
+                            || (parsed.scheme() == "http"
+                                && matches!(
+                                    parsed.host_str(),
+                                    Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+                                ))) =>
                 {
                     row.remove_css_class("error");
                     state.set_base_url(trimmed);
@@ -414,7 +447,9 @@ pub fn page(
                 }
                 _ => {
                     row.add_css_class("error");
-                    network.set_description(Some("Введите корректный http(s) URL"));
+                    network.set_description(Some(
+                        "Требуется https:// URL (http:// допустим только для localhost)",
+                    ));
                 }
             }
         }
@@ -424,7 +459,10 @@ pub fn page(
 
     // ── Аккаунт ──────────────────────────────────────────────────────────────
     let account = adw::PreferencesGroup::builder().title("Аккаунт").build();
-    let logout_row = adw::ActionRow::builder().title("Выйти").build();
+    let logout_row = adw::ActionRow::builder()
+        .title("Выйти")
+        .use_markup(false)
+        .build();
     let sync_account_subtitle = |state: &AppState, row: &adw::ActionRow| {
         row.set_subtitle(
             &state
@@ -445,13 +483,32 @@ pub fn page(
         let state = state.clone();
         let store = store.clone();
         let on_logout = on_logout.clone();
-        move |_| {
-            let _ = store.clear();
-            state.set_token(None);
-            state.set_profile(None);
-            state.set_profile_id(None);
-            config::clear_profile_id();
-            on_logout();
+        move |row| {
+            let do_logout = {
+                let state = state.clone();
+                let store = store.clone();
+                let on_logout = on_logout.clone();
+                move || {
+                    let _ = store.clear();
+                    state.set_token(None);
+                    state.set_profile(None);
+                    state.set_profile_id(None);
+                    config::clear_profile_id();
+                    on_logout();
+                }
+            };
+            if !state.is_authed() {
+                do_logout();
+                return;
+            }
+            style::confirm_destructive(
+                row,
+                "Выйти из аккаунта?",
+                "Локальный токен сессии будет удалён. Скачанные серии на диске останутся.",
+                "Выйти",
+                true,
+                do_logout,
+            );
         }
     });
     account.add(&logout_row);

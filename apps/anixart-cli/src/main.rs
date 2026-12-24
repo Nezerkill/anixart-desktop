@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anixart_api::endpoints::{AuthApi, CatalogApi, ProfileApi};
@@ -18,13 +19,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Войти и сохранить токен.
+    /// Войти и сохранить токен (пароль берётся из `ANIXART_PASSWORD` или интерактивно/из stdin).
     Login {
         #[arg(long)]
         login: String,
-        /// Пароль. Лучше передавать через ANIXART_PASSWORD или ввод в stdin.
-        #[arg(long, env = "ANIXART_PASSWORD")]
-        password: Option<String>,
     },
     /// Информация о своём профиле.
     Profile,
@@ -42,13 +40,31 @@ fn token_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
 }
 
 fn read_password() -> Result<String, Box<dyn std::error::Error>> {
-    match rpassword::prompt_password("Пароль: ") {
-        Ok(password) => Ok(password),
-        Err(_) => {
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            Ok(line.trim().to_owned())
+    if let Ok(env_pass) = std::env::var("ANIXART_PASSWORD") {
+        if !env_pass.is_empty() {
+            return Ok(env_pass);
         }
+    }
+    let password = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Пароль: ")?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line.trim_end_matches(&['\r', '\n'][..]).to_owned()
+    };
+    if password.is_empty() {
+        return Err("пароль не может быть пустым".into());
+    }
+    Ok(password)
+}
+
+fn display_title<'a>(ru: &'a str, orig: &'a str) -> &'a str {
+    if !ru.trim().is_empty() {
+        ru
+    } else if !orig.trim().is_empty() {
+        orig
+    } else {
+        "(без названия)"
     }
 }
 
@@ -66,11 +82,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = FileTokenStore::new(token_path()?);
 
     match cli.command {
-        Command::Login { login, password } => {
-            let password = match password {
-                Some(password) => password,
-                None => read_password()?,
-            };
+        Command::Login { login } => {
+            let password = read_password()?;
             let api = client(&cli.base_url, None)?;
             let response = AuthApi::new(&api).sign_in(&login, &password).await?;
             let token = response.profile_token.ok_or("сервер не вернул токен")?;
@@ -95,13 +108,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Release { id } => {
-            let token = store.load()?.ok_or("нет токена: сначала выполните login")?;
-            let api = client(&cli.base_url, Some(token))?;
+            let token = store.load()?;
+            let api = client(&cli.base_url, token)?;
             let response = CatalogApi::new(&api).release(id, true).await?;
             match response.release {
                 Some(release) => println!(
                     "#{} {} ({}) рейтинг {:.2}, голосов {}",
-                    release.id, release.title_ru, release.year, release.grade, release.vote_count
+                    release.id,
+                    display_title(&release.title_ru, &release.title_original),
+                    release.year,
+                    release.grade,
+                    release.vote_count
                 ),
                 None => println!("Релиз не найден (code={})", response.code),
             }
@@ -111,7 +128,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let api = client(&cli.base_url, Some(token))?;
             let response = CatalogApi::new(&api).search_releases(&query, 0).await?;
             for release in response.releases.iter().take(20) {
-                println!("#{} {} ({})", release.id, release.title_ru, release.year);
+                println!(
+                    "#{} {} ({})",
+                    release.id,
+                    display_title(&release.title_ru, &release.title_original),
+                    release.year
+                );
             }
             println!("Всего показано: {}", response.releases.len().min(20));
         }

@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use anixart_api::ApiClient;
 use anixart_parsers::{ParsedVideo, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::runtime;
 use crate::ui::episodes::{resolve, Resolved};
@@ -21,6 +21,8 @@ use crate::ui::episodes::{resolve, Resolved};
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 const DOWNLOAD_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Предпочитаемое качество видео при скачивании.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -207,16 +209,20 @@ enum DownloadEvent {
 
 struct TaskControl {
     cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
     child_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl TaskControl {
     fn cancel_now(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
         if let Ok(guard) = self.child_pid.lock() {
             if let Some(pid) = *guard {
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
                 }
             }
         }
@@ -229,6 +235,7 @@ struct ManagerInner {
     next_id: u64,
     next_listener_id: u64,
     items: Vec<DownloadItem>,
+    by_key: HashMap<EpisodeKey, u64>,
     controls: HashMap<u64, TaskControl>,
     listeners: ListenerList,
     sender: async_channel::Sender<DownloadEvent>,
@@ -265,6 +272,7 @@ impl DownloadManager {
                 next_id: 1,
                 next_listener_id: 1,
                 items: Vec::new(),
+                by_key: HashMap::new(),
                 controls: HashMap::new(),
                 listeners: Vec::new(),
                 sender,
@@ -283,8 +291,15 @@ impl DownloadManager {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
-        let Ok(records) = serde_json::from_str::<Vec<DownloadedRecord>>(&text) else {
-            return;
+        let records = match serde_json::from_str::<Vec<DownloadedRecord>>(&text) {
+            Ok(records) => records,
+            Err(_) => {
+                let backup = path.with_extension("json.corrupt.bak");
+                if !backup.exists() {
+                    let _ = std::fs::copy(&path, &backup);
+                }
+                return;
+            }
         };
         let mut inner = self.inner.borrow_mut();
         let mut pruned = false;
@@ -298,7 +313,7 @@ impl DownloadManager {
                 source_id: rec.source_id,
                 position: rec.position,
             };
-            if inner.items.iter().any(|item| item.key == key) {
+            if inner.by_key.contains_key(&key) {
                 continue;
             }
             let id = inner.next_id;
@@ -306,6 +321,7 @@ impl DownloadManager {
             let size_bytes = std::fs::metadata(&rec.path)
                 .map(|m| m.len())
                 .unwrap_or(rec.size_bytes);
+            inner.by_key.insert(key, id);
             inner.items.push(DownloadItem {
                 id,
                 key,
@@ -324,6 +340,22 @@ impl DownloadManager {
         drop(inner);
         if pruned {
             self.persist_index();
+        }
+    }
+
+    /// Отменяет все активные загрузки (вызывается при завершении приложения).
+    pub fn cancel_all(&self) {
+        let controls: Vec<TaskControl> = {
+            let mut inner = self.inner.borrow_mut();
+            for item in &mut inner.items {
+                if item.status.is_active() {
+                    item.status = DownloadStatus::Cancelled;
+                }
+            }
+            inner.controls.drain().map(|(_, ctrl)| ctrl).collect()
+        };
+        for ctrl in controls {
+            ctrl.cancel_now();
         }
     }
 
@@ -368,54 +400,67 @@ impl DownloadManager {
             .count()
     }
 
-    /// Текущий статус конкретной серии (если есть в списке).
+    /// Текущий статус конкретной серии в памяти (O(1) без синхронного `stat()`).
     pub fn status_for(&self, key: EpisodeKey) -> Option<DownloadStatus> {
         let inner = self.inner.borrow();
+        let id = *inner.by_key.get(&key)?;
         inner
             .items
             .iter()
-            .find(|item| item.key == key)
+            .find(|item| item.id == id)
             .map(|item| item.status.clone())
     }
 
-    /// Локальный путь уже скачанной серии, если файл существует на диске.
+    /// Локальный путь уже скачанной серии, если файл действительно существует на диске.
+    /// Если файл был удалён вне приложения — очищает устаревшую запись.
     pub fn local_path(&self, key: EpisodeKey) -> Option<PathBuf> {
-        let inner = self.inner.borrow();
-        inner.items.iter().find_map(|item| {
-            if item.key != key {
-                return None;
-            }
-            match &item.status {
-                DownloadStatus::Completed { path, .. } if path.is_file() => Some(path.clone()),
-                _ => None,
-            }
-        })
+        let found = {
+            let inner = self.inner.borrow();
+            let id = *inner.by_key.get(&key)?;
+            inner.items.iter().find_map(|item| {
+                if item.id != id {
+                    return None;
+                }
+                match &item.status {
+                    DownloadStatus::Completed { path, .. } => Some((id, path.clone())),
+                    _ => None,
+                }
+            })
+        };
+        let (id, path) = found?;
+        if path.is_file() {
+            Some(path)
+        } else {
+            self.remove(id, false);
+            None
+        }
     }
 
     /// Ставит серию в очередь скачивания. Возвращает `id` задачи.
     pub fn enqueue(&self, client: ApiClient, request: DownloadRequest) -> u64 {
         self.ensure_dispatcher();
         let key = request.key();
-        let (id, sender, semaphore, cancel, child_pid) = {
+        let (id, sender, semaphore, cancel, notify, child_pid) = {
             let mut inner = self.inner.borrow_mut();
-            // Если серия уже активна или скачана (и файл на месте) — не дублируем.
-            if let Some(existing) = inner.items.iter().find(|item| item.key == key) {
-                match &existing.status {
-                    DownloadStatus::Queued
-                    | DownloadStatus::Resolving
-                    | DownloadStatus::Downloading { .. } => return existing.id,
-                    DownloadStatus::Completed { path, .. } if path.is_file() => {
-                        return existing.id
+            if let Some(&existing_id) = inner.by_key.get(&key) {
+                if let Some(existing) = inner.items.iter().find(|item| item.id == existing_id) {
+                    match &existing.status {
+                        DownloadStatus::Queued
+                        | DownloadStatus::Resolving
+                        | DownloadStatus::Downloading { .. } => return existing.id,
+                        DownloadStatus::Completed { path, .. } if path.is_file() => {
+                            return existing.id
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-            // Убираем старую неудавшуюся/отменённую/битую запись для той же серии.
             inner.items.retain(|item| item.key != key);
 
             let id = inner.next_id;
             inner.next_id = inner.next_id.wrapping_add(1);
             let episode_name = display_episode_name(&request.episode);
+            inner.by_key.insert(key, id);
             inner.items.push(DownloadItem {
                 id,
                 key,
@@ -429,11 +474,13 @@ impl DownloadManager {
             });
 
             let cancel = Arc::new(AtomicBool::new(false));
+            let notify = Arc::new(Notify::new());
             let child_pid = Arc::new(Mutex::new(None));
             inner.controls.insert(
                 id,
                 TaskControl {
                     cancel: cancel.clone(),
+                    notify: notify.clone(),
                     child_pid: child_pid.clone(),
                 },
             );
@@ -442,6 +489,7 @@ impl DownloadManager {
                 inner.sender.clone(),
                 inner.semaphore.clone(),
                 cancel,
+                notify,
                 child_pid,
             )
         };
@@ -449,7 +497,10 @@ impl DownloadManager {
         self.notify();
 
         runtime::spawn(async move {
-            run_download_task(id, client, request, semaphore, cancel, child_pid, sender).await;
+            run_download_task(
+                id, client, request, semaphore, cancel, notify, child_pid, sender,
+            )
+            .await;
         });
 
         id
@@ -490,7 +541,7 @@ impl DownloadManager {
         }
     }
 
-    /// Удаляет запись из менеджера (и опционально удаляет файл с диска).
+    /// Удаляет запись из менеджера (и опционально удаляет `.mp4` файл с диска, не переходя по симлинкам).
     pub fn remove(&self, id: u64, delete_file: bool) {
         let path_to_delete = {
             let mut inner = self.inner.borrow_mut();
@@ -510,12 +561,24 @@ impl DownloadManager {
             } else {
                 None
             };
-            inner.items.retain(|item| item.id != id);
+            if let Some(pos) = inner.items.iter().position(|item| item.id == id) {
+                let removed = inner.items.remove(pos);
+                if inner.by_key.get(&removed.key) == Some(&id) {
+                    inner.by_key.remove(&removed.key);
+                }
+            }
             path
         };
 
         if let Some(path) = path_to_delete {
-            let _ = std::fs::remove_file(&path);
+            let is_regular_mp4 = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+            if is_regular_mp4 {
+                let _ = std::fs::remove_file(&path);
+            }
         }
         self.persist_index();
         self.notify();
@@ -523,14 +586,24 @@ impl DownloadManager {
 
     /// Убирает из списка все завершённые с ошибкой и отменённые задачи.
     pub fn clear_failed(&self) {
-        let before = self.inner.borrow().items.len();
-        self.inner.borrow_mut().items.retain(|item| {
-            !matches!(
+        let mut inner = self.inner.borrow_mut();
+        let before = inner.items.len();
+        let inner_ref = &mut *inner;
+        let items = &mut inner_ref.items;
+        let by_key = &mut inner_ref.by_key;
+        items.retain(|item| {
+            let drop_it = matches!(
                 item.status,
                 DownloadStatus::Failed { .. } | DownloadStatus::Cancelled
-            )
+            );
+            if drop_it && by_key.get(&item.key) == Some(&item.id) {
+                by_key.remove(&item.key);
+            }
+            !drop_it
         });
-        if self.inner.borrow().items.len() != before {
+        let changed = inner.items.len() != before;
+        drop(inner);
+        if changed {
             self.notify();
         }
     }
@@ -553,6 +626,7 @@ impl DownloadManager {
 
     fn apply_event(&self, event: DownloadEvent) {
         let mut persist = false;
+        let mut orphan_path: Option<PathBuf> = None;
         {
             let mut inner = self.inner.borrow_mut();
             match event {
@@ -592,9 +666,15 @@ impl DownloadManager {
                     size_bytes,
                 } => {
                     inner.controls.remove(&id);
-                    if let Some(item) = inner.items.iter_mut().find(|item| item.id == id) {
-                        item.status = DownloadStatus::Completed { path, size_bytes };
-                        persist = true;
+                    match inner.items.iter_mut().find(|item| item.id == id) {
+                        Some(item) if !matches!(item.status, DownloadStatus::Cancelled) => {
+                            item.status = DownloadStatus::Completed { path, size_bytes };
+                            persist = true;
+                        }
+                        _ => {
+                            // Задача уже отменена или удалена — не оставляем бесхозный файл на диске.
+                            orphan_path = Some(path);
+                        }
                     }
                 }
                 DownloadEvent::Failed { id, message } => {
@@ -612,6 +692,9 @@ impl DownloadManager {
                     }
                 }
             }
+        }
+        if let Some(path) = orphan_path {
+            let _ = std::fs::remove_file(path);
         }
         if persist {
             self.persist_index();
@@ -663,11 +746,22 @@ impl DownloadManager {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        if let Ok(json) = serde_json::to_string_pretty(&records) {
-            if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+        let Ok(json) = serde_json::to_string_pretty(&records) else {
+            return;
+        };
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        let ok = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })()
+        .is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -697,40 +791,53 @@ fn display_episode_name(episode: &Episode) -> String {
     }
 }
 
-/// Очищает компонент имени файла от недопустимых символов.
+/// Очищает компонент имени файла от недопустимых символов и ограничивает длину по байтам UTF-8
+/// (≤ 140 байт, чтобы итоговое имя с префиксом и `.part.<id>.mp4` никогда не превышало `NAME_MAX = 255`).
 pub fn sanitize_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
+    const MAX_BYTES: usize = 140;
+    let mut out = String::with_capacity(name.len().min(MAX_BYTES));
     let mut prev_space = false;
     for ch in name.chars() {
         let bad = matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             || ch.is_control();
-        if bad || ch.is_whitespace() {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
+        let next = if bad || ch.is_whitespace() {
+            if prev_space || out.is_empty() {
+                continue;
             }
+            prev_space = true;
+            ' '
         } else {
-            out.push(ch);
             prev_space = false;
+            ch
+        };
+        if out.len() + next.len_utf8() > MAX_BYTES {
+            break;
         }
+        out.push(next);
     }
     let trimmed = out.trim_matches(|c: char| c == ' ' || c == '.');
-    let clipped: String = trimmed.chars().take(100).collect();
-    let clipped = clipped.trim_matches(|c: char| c == ' ' || c == '.');
-    if clipped.is_empty() {
+    if trimmed.is_empty() {
         "Unknown".to_owned()
     } else {
-        clipped.to_owned()
+        trimmed.to_owned()
     }
 }
 
-/// Итоговый путь сохранения серии: `<dir>/<Релиз>/<Озвучка>/01 - <Название>.mp4`.
+/// Итоговый путь сохранения серии: `<dir>/<Релиз>/<Озвучка (Источник)>/01 - <Название>.mp4`.
 pub fn build_output_path(request: &DownloadRequest) -> PathBuf {
     let release_dir = sanitize_filename(&request.release_title);
-    let voice_dir = sanitize_filename(&request.voice_name);
+    let voice_raw = if request.source_name.trim().is_empty() {
+        request.voice_name.clone()
+    } else {
+        format!("{} ({})", request.voice_name.trim(), request.source_name.trim())
+    };
+    let voice_dir = sanitize_filename(&voice_raw);
     let ep_name = sanitize_filename(request.episode.name.trim());
     let file_stem = if ep_name == "Unknown" {
-        format!("{:02} - Серия {}", request.episode.position, request.episode.position)
+        format!(
+            "{:02} - Серия {}",
+            request.episode.position, request.episode.position
+        )
     } else {
         format!("{:02} - {ep_name}", request.episode.position)
     };
@@ -739,6 +846,22 @@ pub fn build_output_path(request: &DownloadRequest) -> PathBuf {
         .join(release_dir)
         .join(voice_dir)
         .join(format!("{file_stem}.mp4"))
+}
+
+/// Проверяет, что URL использует безопасную схему `http` или `https` и содержит хост.
+pub fn is_http_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str() == ub.host_str()
+        && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
 /// Числовая высота разрешения из строки качества (`"1080p"` → `1080`).
@@ -773,19 +896,16 @@ pub fn pick_stream(streams: &[Stream], pref: DownloadQuality) -> Option<&Stream>
         return None;
     }
     let Some(target) = pref.target_height() else {
-        // Максимальное доступное разрешение.
         return streams
             .iter()
             .max_by_key(|s| parse_quality_height(&s.quality));
     };
-    // 1. Точное совпадение.
     if let Some(exact) = streams
         .iter()
         .find(|s| parse_quality_height(&s.quality) == target)
     {
         return Some(exact);
     }
-    // 2. Ближайшее ниже или равное target (но > 0).
     if let Some(below) = streams
         .iter()
         .filter(|s| {
@@ -796,7 +916,6 @@ pub fn pick_stream(streams: &[Stream], pref: DownloadQuality) -> Option<&Stream>
     {
         return Some(below);
     }
-    // 3. Минимальное выше target.
     if let Some(above) = streams
         .iter()
         .filter(|s| parse_quality_height(&s.quality) > target)
@@ -836,7 +955,6 @@ pub fn parse_hls_duration(playlist: &str) -> Option<f64> {
     }
 }
 
-/// Извлекает первый вложенный плейлист из master HLS-манифеста.
 fn first_hls_variant_url(master: &str, base_url: &str) -> Option<String> {
     let mut expect_uri = false;
     for line in master.lines() {
@@ -887,16 +1005,23 @@ pub fn format_duration(secs: f64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_download_task(
     id: u64,
     client: ApiClient,
     request: DownloadRequest,
     semaphore: Arc<Semaphore>,
     cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
     child_pid: Arc<Mutex<Option<u32>>>,
     sender: async_channel::Sender<DownloadEvent>,
 ) {
-    let Ok(_permit) = semaphore.acquire_owned().await else {
+    let permit = tokio::select! {
+        biased;
+        _ = notify.notified() => None,
+        res = semaphore.acquire_owned() => res.ok(),
+    };
+    let Some(_permit) = permit else {
         let _ = sender.send(DownloadEvent::Cancelled(id)).await;
         return;
     };
@@ -906,19 +1031,25 @@ async fn run_download_task(
     }
 
     let _ = sender.send(DownloadEvent::Resolving(id)).await;
-    let parsed = match resolve(&client, request.release_id, &request.episode).await {
-        Ok(Resolved::Video { parsed, .. }) => *parsed,
-        Ok(Resolved::External { .. }) => {
-            let _ = sender
-                .send(DownloadEvent::Failed {
-                    id,
-                    message: "Источник отдаёт только внешний iframe — скачать напрямую нельзя"
-                        .to_owned(),
-                })
-                .await;
+    let resolved = tokio::select! {
+        biased;
+        _ = notify.notified() => Err(DownloadErr::Cancelled),
+        res = resolve(&client, request.release_id, &request.episode) => match res {
+            Ok(Resolved::Video { parsed, .. }) => Ok(*parsed),
+            Ok(Resolved::External { .. }) => Err(DownloadErr::Message(
+                "Источник отдаёт только внешний iframe — скачать напрямую нельзя".to_owned(),
+            )),
+            Err(message) => Err(DownloadErr::Message(message)),
+        }
+    };
+
+    let parsed = match resolved {
+        Ok(parsed) => parsed,
+        Err(DownloadErr::Cancelled) => {
+            let _ = sender.send(DownloadEvent::Cancelled(id)).await;
             return;
         }
-        Err(message) => {
+        Err(DownloadErr::Message(message)) => {
             let _ = sender.send(DownloadEvent::Failed { id, message }).await;
             return;
         }
@@ -938,6 +1069,16 @@ async fn run_download_task(
             .await;
         return;
     };
+
+    if !is_http_url(&stream.url) {
+        let _ = sender
+            .send(DownloadEvent::Failed {
+                id,
+                message: "Неподдерживаемая схема URL видеопотока".to_owned(),
+            })
+            .await;
+        return;
+    }
 
     let _ = sender
         .send(DownloadEvent::Quality {
@@ -961,13 +1102,19 @@ async fn run_download_task(
     let part = dest.with_extension(format!("part.{id}.mp4"));
 
     let outcome = if is_hls_url(&stream.url) {
-        download_hls(id, &stream.url, &parsed, &part, &cancel, &child_pid, &sender).await
+        download_hls(
+            id, &stream.url, &parsed, &part, &cancel, &notify, &child_pid, &sender,
+        )
+        .await
     } else {
-        match download_direct(id, &stream.url, &parsed, &part, &cancel, &sender).await {
+        match download_direct(id, &stream.url, &parsed, &part, &cancel, &notify, &sender).await {
             Ok(DirectOutcome::Done(size)) => Ok(size),
             Ok(DirectOutcome::IsHls) => {
                 let _ = tokio::fs::remove_file(&part).await;
-                download_hls(id, &stream.url, &parsed, &part, &cancel, &child_pid, &sender).await
+                download_hls(
+                    id, &stream.url, &parsed, &part, &cancel, &notify, &child_pid, &sender,
+                )
+                .await
             }
             Err(err) => Err(err),
         }
@@ -1027,6 +1174,7 @@ fn build_http_client() -> Result<reqwest::Client, DownloadErr> {
     reqwest::Client::builder()
         .user_agent(DOWNLOAD_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| DownloadErr::Message(format!("HTTP-клиент: {e}")))
 }
@@ -1034,12 +1182,15 @@ fn build_http_client() -> Result<reqwest::Client, DownloadErr> {
 fn apply_headers(
     mut req: reqwest::RequestBuilder,
     parsed: &ParsedVideo,
+    include_cookie: bool,
 ) -> reqwest::RequestBuilder {
     if let Some(referer) = &parsed.referer {
-        req = req.header("Referer", referer.as_str());
+        req = req.header("Referer", clean_header_value(referer));
     }
-    if let Some(cookie) = &parsed.cookie {
-        req = req.header("Cookie", cookie.as_str());
+    if include_cookie {
+        if let Some(cookie) = &parsed.cookie {
+            req = req.header("Cookie", clean_header_value(cookie));
+        }
     }
     req
 }
@@ -1050,13 +1201,17 @@ async fn download_direct(
     parsed: &ParsedVideo,
     part: &Path,
     cancel: &Arc<AtomicBool>,
+    notify: &Arc<Notify>,
     sender: &async_channel::Sender<DownloadEvent>,
 ) -> Result<DirectOutcome, DownloadErr> {
     let http = build_http_client()?;
-    let mut response = apply_headers(http.get(url), parsed)
-        .send()
-        .await
-        .map_err(|e| DownloadErr::Message(format!("Сеть: {}", e.without_url())))?;
+    let mut response = tokio::select! {
+        biased;
+        _ = notify.notified() => return Err(DownloadErr::Cancelled),
+        res = apply_headers(http.get(url), parsed, true).send() => {
+            res.map_err(|e| DownloadErr::Message(format!("Сеть: {}", e.without_url())))?
+        }
+    };
 
     if !response.status().is_success() {
         return Err(DownloadErr::Message(format!(
@@ -1070,8 +1225,7 @@ async fn download_direct(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
     {
-        let ct = ct.to_ascii_lowercase();
-        if ct.contains("mpegurl") {
+        if ct.to_ascii_lowercase().contains("mpegurl") {
             return Ok(DirectOutcome::IsHls);
         }
     }
@@ -1085,14 +1239,20 @@ async fn download_direct(
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut first_chunk = true;
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| DownloadErr::Message(format!("Обрыв загрузки: {}", e.without_url())))?
-    {
+    loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(DownloadErr::Cancelled);
         }
+        let next_chunk = tokio::select! {
+            biased;
+            _ = notify.notified() => return Err(DownloadErr::Cancelled),
+            res = response.chunk() => {
+                res.map_err(|e| DownloadErr::Message(format!("Обрыв загрузки: {}", e.without_url())))?
+            }
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         if first_chunk {
             first_chunk = false;
             if chunk.starts_with(b"#EXTM3U") {
@@ -1124,6 +1284,19 @@ async fn download_direct(
     file.flush()
         .await
         .map_err(|e| DownloadErr::Message(format!("Ошибка сохранения: {e}")))?;
+
+    if done == 0 {
+        return Err(DownloadErr::Message("Сервер вернул пустой файл".to_owned()));
+    }
+    if let Some(expected) = total.filter(|&t| t > 0) {
+        if done < expected {
+            return Err(DownloadErr::Message(format!(
+                "Загрузка оборвалась ({} из {})",
+                format_bytes(done),
+                format_bytes(expected)
+            )));
+        }
+    }
     Ok(DirectOutcome::Done(done))
 }
 
@@ -1133,7 +1306,7 @@ async fn estimate_hls_duration(url: &str, parsed: &ParsedVideo) -> Option<f64> {
         .timeout(Duration::from_secs(6))
         .build()
         .ok()?;
-    let text = apply_headers(http.get(url), parsed)
+    let text = apply_headers(http.get(url), parsed, true)
         .send()
         .await
         .ok()?
@@ -1144,7 +1317,11 @@ async fn estimate_hls_duration(url: &str, parsed: &ParsedVideo) -> Option<f64> {
         return Some(dur);
     }
     let variant_url = first_hls_variant_url(&text, url)?;
-    let variant_text = apply_headers(http.get(&variant_url), parsed)
+    if !is_http_url(&variant_url) {
+        return None;
+    }
+    let keep_cookie = same_origin(url, &variant_url);
+    let variant_text = apply_headers(http.get(&variant_url), parsed, keep_cookie)
         .send()
         .await
         .ok()?
@@ -1158,23 +1335,39 @@ fn clean_header_value(val: &str) -> String {
     val.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
+fn safe_ffmpeg_output_path(part: &Path) -> PathBuf {
+    if part.is_absolute() {
+        part.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(part)
+    } else {
+        PathBuf::from(".").join(part)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_hls(
     id: u64,
     url: &str,
     parsed: &ParsedVideo,
     part: &Path,
     cancel: &Arc<AtomicBool>,
+    notify: &Arc<Notify>,
     child_pid: &Arc<Mutex<Option<u32>>>,
     sender: &async_channel::Sender<DownloadEvent>,
 ) -> Result<u64, DownloadErr> {
-    let total_duration = estimate_hls_duration(url, parsed).await;
+    let total_duration = tokio::select! {
+        biased;
+        _ = notify.notified() => return Err(DownloadErr::Cancelled),
+        dur = estimate_hls_duration(url, parsed) => dur,
+    };
     if cancel.load(Ordering::SeqCst) {
         return Err(DownloadErr::Cancelled);
     }
 
     let url = url.to_owned();
     let parsed = parsed.clone();
-    let part = part.to_path_buf();
+    let part = safe_ffmpeg_output_path(part);
     let cancel = cancel.clone();
     let child_pid = child_pid.clone();
     let sender = sender.clone();
@@ -1208,6 +1401,9 @@ fn run_ffmpeg_hls(
 ) -> Result<u64, DownloadErr> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"]);
+    // Ограничиваем протоколы (без file:/concat: LFI) и ставим сетевой read/write timeout 60s.
+    cmd.args(["-protocol_whitelist", "http,https,tcp,tls,crypto"]);
+    cmd.args(["-rw_timeout", "60000000"]);
     cmd.args(["-user_agent", DOWNLOAD_USER_AGENT]);
 
     let mut headers = String::new();
@@ -1248,10 +1444,10 @@ fn run_ffmpeg_hls(
     }
     if cancel.load(Ordering::SeqCst) {
         let _ = child.kill();
-        let _ = child.wait();
         if let Ok(mut guard) = child_pid.lock() {
             *guard = None;
         }
+        let _ = child.wait();
         return Err(DownloadErr::Cancelled);
     }
 
@@ -1315,12 +1511,16 @@ fn run_ffmpeg_hls(
         }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| DownloadErr::Message(format!("ffmpeg wait: {e}")))?;
+    if cancel.load(Ordering::SeqCst) {
+        let _ = child.kill();
+    }
+    // Очищаем PID строго ДО child.wait(), чтобы исключить гонку переиспользования PID ядром.
     if let Ok(mut guard) = child_pid.lock() {
         *guard = None;
     }
+    let status = child
+        .wait()
+        .map_err(|e| DownloadErr::Message(format!("ffmpeg wait: {e}")))?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::SeqCst) {
@@ -1335,6 +1535,9 @@ fn run_ffmpeg_hls(
     }
 
     let final_size = std::fs::metadata(part).map(|m| m.len()).unwrap_or(bytes_done);
+    if final_size == 0 {
+        return Err(DownloadErr::Message("ffmpeg сохранил пустой файл".to_owned()));
+    }
     Ok(final_size)
 }
 
@@ -1343,10 +1546,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitizes_filenames_safely() {
+    fn sanitizes_filenames_safely_and_limits_utf8_bytes() {
         assert_eq!(sanitize_filename("Re:Zero / 2 сезон?"), "Re Zero 2 сезон");
         assert_eq!(sanitize_filename("...///..."), "Unknown");
         assert_eq!(sanitize_filename("  Обычное   название. "), "Обычное название");
+        let long_cjk = "進撃の巨人".repeat(30);
+        let safe = sanitize_filename(&long_cjk);
+        assert!(safe.len() <= 140);
+        assert!(!safe.is_empty());
+    }
+
+    #[test]
+    fn output_path_distinguishes_sources() {
+        let req1 = DownloadRequest {
+            release_id: 1,
+            release_title: "Аниме".into(),
+            voice_name: "AniDUB".into(),
+            source_name: "Kodik".into(),
+            episode: Episode {
+                position: 1,
+                name: "1 серия".into(),
+                ..Episode::default()
+            },
+            quality: DownloadQuality::Best,
+            download_dir: PathBuf::from("/tmp/dl"),
+        };
+        let mut req2 = req1.clone();
+        req2.source_name = "Sibnet".into();
+        assert_ne!(build_output_path(&req1), build_output_path(&req2));
     }
 
     #[test]
@@ -1383,6 +1610,8 @@ mod tests {
     fn detects_hls_and_parses_extinf_duration() {
         assert!(is_hls_url("https://cdn.example/video:hls:manifest.m3u8?tok=1"));
         assert!(!is_hls_url("https://cdn.example/video.mp4?token=abc"));
+        assert!(is_http_url("https://cdn.example/a.mp4"));
+        assert!(!is_http_url("file:///etc/passwd"));
 
         let playlist = "#EXTM3U\n#EXTINF:4.004,\nseg1.ts\n#EXTINF:5.5,\nseg2.ts\n#EXT-X-ENDLIST\n";
         let dur = parse_hls_duration(playlist).unwrap();

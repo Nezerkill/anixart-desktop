@@ -61,7 +61,9 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
     subtitle_orig.set_wrap(true);
     subtitle_orig.set_visible(false);
 
-    let meta_pills = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let meta_pills = adw::WrapBox::new();
+    meta_pills.set_child_spacing(6);
+    meta_pills.set_line_spacing(6);
     let genres_flow = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .max_children_per_line(10)
@@ -87,9 +89,14 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
 
     let action_status = gtk::Label::new(None);
     action_status.set_xalign(0.0);
+    action_status.set_wrap(true);
     action_status.add_css_class("caption");
     action_status.add_css_class("dim-label");
     action_status.set_visible(false);
+    let retry_release = gtk::Button::with_label("Повторить");
+    retry_release.add_css_class("pill");
+    retry_release.set_halign(gtk::Align::Start);
+    retry_release.set_visible(false);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_margin_top(4);
     actions.append(&favorite);
@@ -103,6 +110,7 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
     info_col.append(&genres_flow);
     info_col.append(&actions);
     info_col.append(&action_status);
+    info_col.append(&retry_release);
     info_col.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     info_col.append(&description);
 
@@ -234,10 +242,16 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
                             updating_list.set(true);
                             dropdown.set_selected(previous.unwrap_or(0) as u32);
                             updating_list.set(false);
+                            status.add_css_class("error");
+                            status.remove_css_class("dim-label");
                             status.set_text(&message);
                             status.set_visible(true);
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            updating_list.set(true);
+                            dropdown.set_selected(previous.unwrap_or(0) as u32);
+                            updating_list.set(false);
+                        }
                     }
                     dropdown.set_sensitive(true);
                 }
@@ -256,105 +270,183 @@ pub fn page(state: &AppState, id: i64, sink: PlaySink) -> adw::NavigationPage {
 
     let page = super::style::detail_page("Релиз", &content);
 
-    let client = state.client();
-    let (sender, receiver) = async_channel::bounded(1);
-    runtime::spawn(async move {
-        let result = match client {
-            Ok(client) => CatalogApi::new(&client)
-                .release(id, true)
-                .await
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        };
-        let _ = sender.send(result).await;
-    });
-    glib::spawn_future_local({
+    let load_release: Rc<dyn Fn()> = Rc::new({
+        let state = state.clone();
         let page = page.clone();
         let release_title = release_title.clone();
-        async move {
-            match receiver.recv().await {
-                Ok(Ok(response)) => {
-                    if let Some(release) = response.release {
-                        let title_text = if release.title_ru.is_empty() {
-                            release.title_original.as_str()
-                        } else {
-                            release.title_ru.as_str()
-                        };
-                        *release_title.borrow_mut() = title_text.to_owned();
-                        title.set_text(title_text);
-                        page.set_title(title_text);
-                        if !release.title_original.is_empty()
-                            && release.title_original != title_text
-                        {
-                            subtitle_orig.set_text(&release.title_original);
-                            subtitle_orig.set_visible(true);
-                        }
-                        if release.grade > 0.0 {
-                            rating_badge.set_text(&format!("★ {:.2}", release.grade));
-                            rating_badge.set_visible(true);
-                        }
+        let title = title.clone();
+        let subtitle_orig = subtitle_orig.clone();
+        let rating_badge = rating_badge.clone();
+        let meta_pills = meta_pills.clone();
+        let genres_flow = genres_flow.clone();
+        let description = description.clone();
+        let picture = picture.clone();
+        let is_favorite = is_favorite.clone();
+        let favorite = favorite.clone();
+        let list_status = list_status.clone();
+        let updating_list = updating_list.clone();
+        let list_dropdown = list_dropdown.clone();
+        let action_status = action_status.clone();
+        let retry_release = retry_release.clone();
+        move || {
+            title.set_text("Загрузка…");
+            action_status.set_visible(false);
+            action_status.remove_css_class("error");
+            action_status.add_css_class("dim-label");
+            retry_release.set_visible(false);
+            while let Some(child) = meta_pills.first_child() {
+                meta_pills.remove(&child);
+            }
+            while let Some(child) = genres_flow.first_child() {
+                genres_flow.remove(&child);
+            }
+            genres_flow.set_visible(false);
 
-                        let add_pill = |text: &str| {
-                            let pill = gtk::Label::new(Some(text));
-                            pill.add_css_class("meta-pill");
-                            pill.add_css_class("dim-label");
-                            meta_pills.append(&pill);
-                        };
-                        if !release.year.is_empty() {
-                            add_pill(&release.year);
-                        }
-                        if let Some(st) = release.status.as_ref().filter(|s| !s.name.is_empty()) {
-                            add_pill(&st.name);
-                        }
-                        if let Some(ep_total) = release.episodes_total.filter(|&n| n > 0) {
-                            add_pill(&format!("{ep_total} эп."));
-                        }
-                        if !release.studio.trim().is_empty() {
-                            add_pill(release.studio.trim());
-                        }
-                        if release.vote_count > 0 {
-                            add_pill(&format!("голосов: {}", release.vote_count));
-                        }
+            let client = state.client();
+            let (sender, receiver) = async_channel::bounded(1);
+            runtime::spawn(async move {
+                let result = match client {
+                    Ok(client) => CatalogApi::new(&client)
+                        .release(id, true)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = sender.send(result).await;
+            });
+            glib::spawn_future_local({
+                let state = state.clone();
+                let page = page.clone();
+                let release_title = release_title.clone();
+                let title = title.clone();
+                let subtitle_orig = subtitle_orig.clone();
+                let rating_badge = rating_badge.clone();
+                let meta_pills = meta_pills.clone();
+                let genres_flow = genres_flow.clone();
+                let description = description.clone();
+                let picture = picture.clone();
+                let is_favorite = is_favorite.clone();
+                let favorite = favorite.clone();
+                let list_status = list_status.clone();
+                let updating_list = updating_list.clone();
+                let list_dropdown = list_dropdown.clone();
+                let action_status = action_status.clone();
+                let retry_release = retry_release.clone();
+                async move {
+                    match receiver.recv().await {
+                        Ok(Ok(response)) => {
+                            if let Some(release) = response.release {
+                                let title_text = if release.title_ru.is_empty() {
+                                    release.title_original.as_str()
+                                } else {
+                                    release.title_ru.as_str()
+                                };
+                                *release_title.borrow_mut() = title_text.to_owned();
+                                title.set_text(title_text);
+                                page.set_title(title_text);
+                                if !release.title_original.is_empty()
+                                    && release.title_original != title_text
+                                {
+                                    subtitle_orig.set_text(&release.title_original);
+                                    subtitle_orig.set_visible(true);
+                                }
+                                if release.grade > 0.0 {
+                                    rating_badge.set_text(&format!("★ {:.2}", release.grade));
+                                    rating_badge.set_visible(true);
+                                }
 
-                        let genres: Vec<&str> = release
-                            .genres
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        if !genres.is_empty() {
-                            for genre in genres {
-                                let chip = gtk::Label::new(Some(genre));
-                                chip.add_css_class("genre-chip");
-                                chip.add_css_class("dim-label");
-                                genres_flow.insert(&chip, -1);
+                                let add_pill = |text: &str| {
+                                    let pill = gtk::Label::new(Some(text));
+                                    pill.add_css_class("meta-pill");
+                                    pill.add_css_class("dim-label");
+                                    meta_pills.append(&pill);
+                                };
+                                if !release.year.is_empty() {
+                                    add_pill(&release.year);
+                                }
+                                if let Some(st) =
+                                    release.status.as_ref().filter(|s| !s.name.is_empty())
+                                {
+                                    add_pill(&st.name);
+                                }
+                                if let Some(ep_total) = release.episodes_total.filter(|&n| n > 0) {
+                                    add_pill(&format!("{ep_total} эп."));
+                                }
+                                if !release.studio.trim().is_empty() {
+                                    add_pill(release.studio.trim());
+                                }
+                                if release.vote_count > 0 {
+                                    add_pill(&format!("голосов: {}", release.vote_count));
+                                }
+
+                                let genres: Vec<&str> = release
+                                    .genres
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                if !genres.is_empty() {
+                                    for genre in genres {
+                                        let chip = gtk::Label::new(Some(genre));
+                                        chip.add_css_class("genre-chip");
+                                        chip.add_css_class("dim-label");
+                                        genres_flow.insert(&chip, -1);
+                                    }
+                                    genres_flow.set_visible(true);
+                                }
+
+                                description.set_text(&release.description);
+                                images::load_sized(&release.image, &picture, 320, 450);
+
+                                let authed = state.is_authed();
+                                is_favorite.set(release.is_favorite);
+                                sync_favorite_button(&favorite, release.is_favorite);
+                                favorite.set_sensitive(authed);
+                                favorite.set_tooltip_text(if authed {
+                                    None
+                                } else {
+                                    Some("Войдите в аккаунт")
+                                });
+
+                                let current_status =
+                                    release.profile_list_status.filter(|s| (1..=5).contains(s));
+                                list_status.set(current_status);
+                                updating_list.set(true);
+                                list_dropdown.set_selected(current_status.unwrap_or(0) as u32);
+                                updating_list.set(false);
+                                list_dropdown.set_sensitive(authed);
+                                list_dropdown.set_tooltip_text(if authed {
+                                    None
+                                } else {
+                                    Some("Войдите в аккаунт")
+                                });
+                            } else {
+                                title.set_text("Релиз не найден");
                             }
-                            genres_flow.set_visible(true);
                         }
-
-                        description.set_text(&release.description);
-                        images::load_sized(&release.image, &picture, 320, 450);
-
-                        is_favorite.set(release.is_favorite);
-                        sync_favorite_button(&favorite, release.is_favorite);
-                        favorite.set_sensitive(true);
-
-                        let current_status =
-                            release.profile_list_status.filter(|s| (1..=5).contains(s));
-                        list_status.set(current_status);
-                        updating_list.set(true);
-                        list_dropdown.set_selected(current_status.unwrap_or(0) as u32);
-                        updating_list.set(false);
-                        list_dropdown.set_sensitive(true);
-                    } else {
-                        title.set_text("Релиз не найден");
+                        Ok(Err(message)) => {
+                            title.set_text("Не удалось загрузить релиз");
+                            action_status.add_css_class("error");
+                            action_status.remove_css_class("dim-label");
+                            action_status.set_text(&message);
+                            action_status.set_visible(true);
+                            retry_release.set_visible(true);
+                        }
+                        Err(_) => {
+                            title.set_text("Загрузка отменена");
+                            retry_release.set_visible(true);
+                        }
                     }
                 }
-                Ok(Err(message)) => title.set_text(&message),
-                Err(_) => title.set_text("Загрузка отменена"),
-            }
+            });
         }
     });
+
+    retry_release.connect_clicked({
+        let load_release = load_release.clone();
+        move |_| load_release()
+    });
+    load_release();
 
     page
 }

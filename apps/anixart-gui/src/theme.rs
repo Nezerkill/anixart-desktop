@@ -302,7 +302,7 @@ fn palette_nord() -> ThemePalette {
         accent_bg: "#88c0d0".into(),
         accent_fg: "#1a242c".into(),
         accent_color: "#88c0d0".into(),
-        destructive_bg: "#bf616a".into(),
+        destructive_bg: "#a8444e".into(),
         destructive_fg: "#eceff4".into(),
     }
 }
@@ -317,17 +317,54 @@ fn palette_sakura_light() -> ThemePalette {
         card_bg: "#ffffff".into(),
         headerbar_bg: "#fdf6f8".into(),
         popover_bg: "#ffffff".into(),
-        accent_bg: "#d95b87".into(),
+        accent_bg: "#b83c69".into(),
         accent_fg: "#ffffff".into(),
-        accent_color: "#c44572".into(),
-        destructive_bg: "#cc3b49".into(),
+        accent_color: "#a82e5a".into(),
+        destructive_bg: "#c02b3a".into(),
         destructive_fg: "#ffffff".into(),
+    }
+}
+
+fn is_valid_hex_color(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn safe_color<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    if is_valid_hex_color(value) {
+        value
+    } else {
+        fallback
     }
 }
 
 /// Генерирует CSS-переопределение палитры GTK4/libadwaita.
 #[must_use]
 pub fn palette_css(p: &ThemePalette) -> String {
+    let fb = if p.is_dark {
+        palette_dark()
+    } else {
+        palette_light()
+    };
+    let (success, warning, error_fg_text, tg_color, vk_color) = if p.is_dark {
+        ("#57c27a", "#f5c211", "#ff7b72", "#4fc3f7", "#7ab0ea")
+    } else {
+        ("#1b7f3b", "#8a5a00", "#b42318", "#0b6ea8", "#2d5d96")
+    };
+    let accent_bg = safe_color(&p.accent_bg, &fb.accent_bg);
+    let accent_fg = safe_color(&p.accent_fg, &fb.accent_fg);
+    let accent_color = safe_color(&p.accent_color, &fb.accent_color);
+    let destructive_bg = safe_color(&p.destructive_bg, &fb.destructive_bg);
+    let destructive_fg = safe_color(&p.destructive_fg, &fb.destructive_fg);
+    let window_bg = safe_color(&p.window_bg, &fb.window_bg);
+    let window_fg = safe_color(&p.window_fg, &fb.window_fg);
+    let view_bg = safe_color(&p.view_bg, &fb.view_bg);
+    let headerbar_bg = safe_color(&p.headerbar_bg, &fb.headerbar_bg);
+    let sidebar_bg = safe_color(&p.sidebar_bg, &fb.sidebar_bg);
+    let card_bg = safe_color(&p.card_bg, &fb.card_bg);
+    let popover_bg = safe_color(&p.popover_bg, &fb.popover_bg);
     format!(
         "\
 @define-color accent_bg_color {accent_bg};
@@ -335,8 +372,14 @@ pub fn palette_css(p: &ThemePalette) -> String {
 @define-color accent_color {accent_color};
 @define-color destructive_bg_color {destructive_bg};
 @define-color destructive_fg_color {destructive_fg};
+@define-color destructive_color {error_fg_text};
 @define-color error_bg_color {destructive_bg};
 @define-color error_fg_color {destructive_fg};
+@define-color error_color {error_fg_text};
+@define-color success_color {success};
+@define-color warning_color {warning};
+@define-color social_tg_color {tg_color};
+@define-color social_vk_color {vk_color};
 @define-color window_bg_color {window_bg};
 @define-color window_fg_color {window_fg};
 @define-color view_bg_color {view_bg};
@@ -357,19 +400,7 @@ pub fn palette_css(p: &ThemePalette) -> String {
 @define-color popover_fg_color {window_fg};
 @define-color dialog_bg_color {window_bg};
 @define-color dialog_fg_color {window_fg};
-",
-        accent_bg = p.accent_bg,
-        accent_fg = p.accent_fg,
-        accent_color = p.accent_color,
-        destructive_bg = p.destructive_bg,
-        destructive_fg = p.destructive_fg,
-        window_bg = p.window_bg,
-        window_fg = p.window_fg,
-        view_bg = p.view_bg,
-        headerbar_bg = p.headerbar_bg,
-        sidebar_bg = p.sidebar_bg,
-        card_bg = p.card_bg,
-        popover_bg = p.popover_bg,
+"
     )
 }
 
@@ -597,6 +628,7 @@ fn extract_matugen_color(colors: &serde_json::Value, mode: &str, token: &str) ->
         .and_then(|t| t.get(mode))
         .and_then(|m| m.get("color"))
         .and_then(|c| c.as_str())
+        .filter(|c| is_valid_hex_color(c))
     {
         return Some(hex.to_owned());
     }
@@ -605,6 +637,7 @@ fn extract_matugen_color(colors: &serde_json::Value, mode: &str, token: &str) ->
         .get(mode)
         .and_then(|m| m.get(token))
         .and_then(|c| c.as_str())
+        .filter(|c| is_valid_hex_color(c))
         .map(str::to_owned)
 }
 
@@ -685,16 +718,22 @@ pub fn generate_with_matugen(wallpaper: &Path, scheme: &str) -> Result<MatugenBu
     if !wallpaper.is_file() {
         return Err(format!("файл обоев не найден: {}", wallpaper.display()));
     }
+    let valid_scheme = MATUGEN_SCHEMES
+        .iter()
+        .find(|(k, _)| *k == scheme)
+        .map(|(k, _)| *k)
+        .unwrap_or(MATUGEN_SCHEMES[0].0);
     let output = Command::new("matugen")
         .args([
             "image",
             "--source-color-index",
             "0",
             "-t",
-            scheme,
+            valid_scheme,
             "--json",
             "hex",
             "--dry-run",
+            "--",
         ])
         .arg(wallpaper)
         .output()

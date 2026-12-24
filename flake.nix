@@ -10,7 +10,7 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
-      packages.${system}.default = pkgs.callPackage ./nix/package.nix { src = self; };
+      packages.${system}.default = pkgs.callPackage ./nix/package.nix { src = ./.; };
 
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
@@ -22,8 +22,7 @@
           gtk4
           libadwaita
           mpv
-          ffmpeg
-          sqlite
+          ffmpeg-headless
         ];
       };
 

@@ -1,18 +1,19 @@
 use regex::Regex;
 
 use crate::http::Http;
-use crate::{ParsedVideo, ParserError, Stream};
+use crate::{normalize_url, ParsedVideo, ParserError, Stream};
 
 /// URL из `CreatePlayer("v=...&...")`.
 #[must_use]
 pub fn extract_url(html: &str) -> Option<String> {
-    let regex = Regex::new(r#"CreatePlayer\("v=(.*?)\\u0026"#).expect("валидная регулярка");
+    let regex =
+        Regex::new(r#"CreatePlayer\("v=(.*?)(?:\\u0026|&|")"#).expect("валидная регулярка");
     let raw = regex.captures(html)?[1].to_owned();
-    Some(
-        percent_encoding::percent_decode_str(&raw)
-            .decode_utf8_lossy()
-            .into_owned(),
-    )
+    let decoded = percent_encoding::percent_decode_str(&raw)
+        .decode_utf8_lossy()
+        .into_owned();
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| normalize_url(trimmed))
 }
 
 pub async fn parse(url: &str, http: &Http) -> Result<ParsedVideo, ParserError> {
